@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.scheduling import Schedule, format_next_run, parse_schedule
 
 if TYPE_CHECKING:
@@ -25,7 +26,7 @@ def start_auto_restart(
     *,
     stop_event: threading.Event,
     players_present: Callable[[], bool],
-    request_restart: Callable[[], None],
+    request_relaunch: Callable[[RelaunchIntent], None],
     rollback_active: bool = False,
     clock: Callable[[], float] = monotonic,
     wall_clock: Callable[[], datetime] | None = None,
@@ -66,7 +67,7 @@ def start_auto_restart(
         expression=settings.auto_restart_cron,
         max_delay=settings.auto_restart_max_delay,
         players_present=players_present,
-        request_restart=request_restart,
+        request_relaunch=request_relaunch,
         clock=clock,
         wall_clock=wall,
         wait=wait,
@@ -84,7 +85,7 @@ class AutoRestartController:
         expression: str,
         max_delay: int,
         players_present: Callable[[], bool],
-        request_restart: Callable[[], None],
+        request_relaunch: Callable[[RelaunchIntent], None],
         clock: Callable[[], float] = monotonic,
         wall_clock: Callable[[], datetime] | None = None,
         wait: Callable[[threading.Event, float], bool] | None = None,
@@ -93,7 +94,7 @@ class AutoRestartController:
         self._expression = expression
         self._max_delay = max_delay
         self._players_present = players_present
-        self._request_restart = request_restart
+        self._request_relaunch = request_relaunch
         self._clock = clock
         self._wall_clock = wall_clock or _local_now
         self._wait = wait or (lambda event, timeout: event.wait(timeout))
@@ -181,7 +182,7 @@ class AutoRestartController:
         if self._stop_event.is_set():
             return
         logger.info("Auto Restart: starting scheduled restart")
-        self._request_restart()
+        self._request_relaunch(RelaunchIntent(RelaunchKind.RESTART))
 
 
 def _local_now() -> datetime:

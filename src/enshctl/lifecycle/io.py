@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from enshctl.download.types import ManifestRecord
     from enshctl.lifecycle.pause_gate import PauseGate
     from enshctl.lifecycle.server import WineTree
-    from enshctl.lifecycle.types import RestartRequest, ServerProcess
+    from enshctl.lifecycle.types import RelaunchIntent, ServerProcess
     from enshctl.presence import PresenceGate
     from enshctl.settings import AppSettings
 
@@ -74,14 +74,14 @@ class LifecycleIO(Protocol):
         *,
         active_manifest: ManifestRecord,
         stop_event: threading.Event,
-        restart_request: RestartRequest,
+        request_relaunch: Callable[[RelaunchIntent], None],
         is_paused: Callable[[], bool],
         pause_gate: PauseGate,
     ) -> threading.Thread | None: ...
 
     def start_rollback(
         self,
-        rollback_request: threading.Event,
+        request_relaunch: Callable[[RelaunchIntent], None],
         stop_event: threading.Event,
     ) -> threading.Thread | None: ...
 
@@ -170,7 +170,7 @@ class SystemLifecycleIO:
         *,
         active_manifest: ManifestRecord,
         stop_event: threading.Event,
-        restart_request: RestartRequest,
+        request_relaunch: Callable[[RelaunchIntent], None],
         is_paused: Callable[[], bool],
         pause_gate: PauseGate,
     ) -> threading.Thread | None:
@@ -183,7 +183,7 @@ class SystemLifecycleIO:
             pause_gate=pause_gate,
             list_latest=latest_manifest,
             download=self._download_manifest,
-            restart_request=restart_request,
+            request_relaunch=request_relaunch,
             is_paused=is_paused,
         )
         return controller.start(stop_event)
@@ -194,12 +194,12 @@ class SystemLifecycleIO:
 
     def start_rollback(
         self,
-        rollback_request: threading.Event,
+        request_relaunch: Callable[[RelaunchIntent], None],
         stop_event: threading.Event,
     ) -> threading.Thread | None:
         if not is_rollback_scheduled(self.settings):
             return None
-        return RollbackController(settings=self.settings, rollback_request=rollback_request).start(stop_event)
+        return RollbackController(settings=self.settings, request_relaunch=request_relaunch).start(stop_event)
 
     def cleanup_wine(self) -> None:
         wine.cleanup(self.settings)

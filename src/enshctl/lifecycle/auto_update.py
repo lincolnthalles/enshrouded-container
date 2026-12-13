@@ -5,6 +5,7 @@ import threading
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.manifests import is_latest_tracking, manifest_sort_key
 from enshctl.presence import PresenceGate, PresenceIntent
 from enshctl.scheduling import parse_cron
@@ -14,7 +15,6 @@ if TYPE_CHECKING:
 
     from enshctl.download.types import ManifestRecord
     from enshctl.lifecycle.pause_gate import PauseGate
-    from enshctl.lifecycle.types import RestartRequest
     from enshctl.settings import AppSettings
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ class AutoUpdateController:
         pause_gate: PauseGate,
         list_latest: Callable[[], ManifestRecord | None],
         download: Callable[[ManifestRecord], None],
-        restart_request: RestartRequest,
+        request_relaunch: Callable[[RelaunchIntent], None],
         is_paused: Callable[[], bool],
         clock: Callable[[], float] = monotonic,
         wait: Callable[[threading.Event, float], bool] | None = None,
@@ -51,7 +51,7 @@ class AutoUpdateController:
         self._pause_gate = pause_gate
         self._list_latest = list_latest
         self._download = download
-        self._restart_request = restart_request
+        self._request_relaunch = request_relaunch
         self._is_paused = is_paused
         self._clock = clock
         self._wait = wait or (lambda event, timeout: event.wait(timeout))
@@ -95,7 +95,7 @@ class AutoUpdateController:
             if self._pending is not None and not self._settings.auto_update_log_only:
                 if self._pending_downloaded:
                     if self._gate_is_clear():
-                        self._request_restart()
+                        self._emit_relaunch()
                         return
                 elif self._should_download(now):
                     self._start_download(now)
@@ -254,11 +254,11 @@ class AutoUpdateController:
         intent = PresenceIntent.UPDATE_WHILE_PAUSED if self._is_paused() else PresenceIntent.UPDATE
         return self._presence_gate.evaluate(intent).is_allowed
 
-    def _request_restart(self) -> None:
+    def _emit_relaunch(self) -> None:
         if self._stop_event.is_set() or self._pending is None:
             return
         logger.info("Auto Update: restarting with manifest %s", self._pending.manifest_id)
-        self._restart_request.request(self._pending)
+        self._request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=self._pending))
 
     def _wait_for_work(self, next_check_at: float) -> None:
         now = self._clock()

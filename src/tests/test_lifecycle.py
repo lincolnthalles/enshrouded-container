@@ -16,7 +16,7 @@ from enshctl.lifecycle.control import AutoPauseStatus, ControlFiles
 from enshctl.lifecycle.io import SystemLifecycleIO
 from enshctl.lifecycle.pause_gate import PauseGate
 from enshctl.lifecycle.runtime import ServerLifecycle, exit_server
-from enshctl.lifecycle.types import ExitRequest, RestartRequest, ServerProcess
+from enshctl.lifecycle.types import ExitRequest, LifecycleOutcome, RelaunchIntent, RelaunchKind, ServerProcess
 from enshctl.paths import SAVE_DIR
 from enshctl.settings import AppSettings, WakeDenyList
 
@@ -184,7 +184,7 @@ class FakeLifecycleIO:
         self.cleanup_error: Exception | None = None
         self.clear_error: Exception | None = None
         self.scheduler_gate: PauseGate | None = None
-        self.restart_request: RestartRequest | None = None
+        self.request_relaunch: Callable[[RelaunchIntent], None] | None = None
         self.active_manifest: ManifestRecord | None = None
         self.updater_started = threading.Event()
 
@@ -209,22 +209,22 @@ class FakeLifecycleIO:
         *,
         active_manifest: ManifestRecord,
         stop_event: threading.Event,
-        restart_request: RestartRequest,
+        request_relaunch: Callable[[RelaunchIntent], None],
         is_paused: Callable[[], bool],
         pause_gate: PauseGate,
     ) -> None:
         del presence_gate, stop_event, is_paused, pause_gate
         self.active_manifest = active_manifest
-        self.restart_request = restart_request
+        self.request_relaunch = request_relaunch
         self.events.append("updater")
         self.updater_started.set()
 
     def start_rollback(
         self,
-        rollback_request: threading.Event,
+        request_relaunch: Callable[[RelaunchIntent], None],
         stop_event: threading.Event,
     ) -> None:
-        del rollback_request, stop_event
+        del request_relaunch, stop_event
 
     def cleanup_wine(self) -> None:
         self.events.append("wine")
@@ -244,6 +244,16 @@ class FakeLifecycleIO:
 
 def _settings(**overrides: object) -> AppSettings:
     return replace(AppSettings(), **overrides)  # type: ignore[arg-type]
+
+
+def _on_start_request(
+    lifecycle: ServerLifecycle,
+    intent: RelaunchIntent,
+) -> Callable[[], None]:
+    def _request() -> None:
+        lifecycle.request_relaunch(intent)
+
+    return _request
 
 
 def _exit(
@@ -343,13 +353,17 @@ def test_lifecycle_shared_shutdown_aborts_before_launch() -> None:
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = ServerLifecycle(
-            _settings(backup_live=False, backup_cold=False, backup_emergency=False),
-            process_control=control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(SAVE_DIR),
-            shutdown_event=shutdown,
-        ).run()
+        code = (
+            ServerLifecycle(
+                _settings(backup_live=False, backup_cold=False, backup_emergency=False),
+                process_control=control,
+                lifecycle_io=io,
+                save_directories=SaveDirectories(SAVE_DIR),
+                shutdown_event=shutdown,
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN it exits cleanly without launching a server
     assert code == 0
@@ -380,7 +394,7 @@ def test_lifecycle_signal_before_launch_preserves_shutdown_backup() -> None:
         patch.object(runtime.signal, "signal"),
         patch.object(lifecycle, "_prepare_auto_pause", side_effect=lifecycle.request_shutdown),
     ):
-        code = lifecycle.run()
+        code = lifecycle.run().exit_code
 
     # THEN the shutdown trigger survives and the cold backup runs
     assert code == 0
@@ -404,9 +418,13 @@ def test_lifecycle_starts_auto_pause_and_resumes_on_exit() -> None:
         patch.object(runtime.signal, "signal"),
         patch.object(runtime.ServerLifecycle, "_build_auto_pause", return_value=pause),
     ):
-        code = runtime.ServerLifecycle(
-            settings, process_control=control, lifecycle_io=io, save_directories=SaveDirectories(SAVE_DIR)
-        ).run()
+        code = (
+            runtime.ServerLifecycle(
+                settings, process_control=control, lifecycle_io=io, save_directories=SaveDirectories(SAVE_DIR)
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN Auto Pause starts after the stream and stops/resumes on exit
     assert code == 0
@@ -449,7 +467,7 @@ def test_lifecycle_wires_wake_deny_list_into_auto_pause(tmp_path: Path) -> None:
 
     # WHEN the lifecycle builds Auto Pause
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        code = lifecycle.run().exit_code
 
     # THEN the deny networks and configured flag reach the wake factory
     assert code == 0
@@ -491,12 +509,16 @@ def test_lifecycle_shares_one_pause_gate(tmp_path: Path) -> None:
         patch.object(runtime, "PlayerReporter", _CapturedReporter),
         patch.object(runtime.config, "generated_query_endpoint", return_value=None),
     ):
-        code = ServerLifecycle(
-            settings,
-            process_control=control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(tmp_path),
-        ).run()
+        code = (
+            ServerLifecycle(
+                settings,
+                process_control=control,
+                lifecycle_io=io,
+                save_directories=SaveDirectories(tmp_path),
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN the controller, reporter, scheduler, and resource poller share one gate
     gate = captured["pause_gate"]
@@ -671,15 +693,14 @@ def test_lifecycle_recovery_restart_relaunches_without_backup() -> None:
         lifecycle_io=io,
         save_directories=SaveDirectories(SAVE_DIR),
     )
-    control.on_start = lifecycle.request_recovery_restart
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.RECOVERY))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        outcome = lifecycle.run()
 
     # THEN it exits cleanly for a relaunch without a backup and clears the PID
-    assert code == 0
-    assert lifecycle.recovery_restart_requested is True
+    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RECOVERY))
     assert io.backups == []
     assert ("signal_game", signal.SIGINT) in events
     assert "wine" in events
@@ -698,15 +719,14 @@ def test_lifecycle_recovery_restart_stop_failure_exits_without_relaunch() -> Non
         lifecycle_io=io,
         save_directories=SaveDirectories(SAVE_DIR),
     )
-    control.on_start = lifecycle.request_recovery_restart
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.RECOVERY))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        outcome = lifecycle.run()
 
     # THEN it exits non-zero and does not expose a relaunch
-    assert code == 1
-    assert lifecycle.recovery_restart_requested is False
+    assert outcome == LifecycleOutcome(1)
     assert "wine" not in events
     assert "clear_pid" not in events
 
@@ -723,15 +743,14 @@ def test_lifecycle_scheduled_restart_relaunches_without_backup() -> None:
         lifecycle_io=io,
         save_directories=SaveDirectories(SAVE_DIR),
     )
-    control.on_start = lifecycle.request_scheduled_restart
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.RESTART))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        outcome = lifecycle.run()
 
     # THEN it exits cleanly for a prepared-tree relaunch and clears the PID
-    assert code == 0
-    assert lifecycle.scheduled_restart_requested is True
+    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RESTART))
     assert io.backups == []
     assert ("signal_game", signal.SIGINT) in events
     assert "wine" in events
@@ -750,15 +769,14 @@ def test_lifecycle_scheduled_restart_stop_failure_exits_without_relaunch() -> No
         lifecycle_io=io,
         save_directories=SaveDirectories(SAVE_DIR),
     )
-    control.on_start = lifecycle.request_scheduled_restart
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.RESTART))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        outcome = lifecycle.run()
 
     # THEN it exits non-zero and does not expose a relaunch
-    assert code == 1
-    assert lifecycle.scheduled_restart_requested is False
+    assert outcome == LifecycleOutcome(1)
     assert "wine" not in events
     assert "clear_pid" not in events
 
@@ -783,12 +801,16 @@ def test_lifecycle_auto_restart_receives_the_rollback_gate() -> None:
         patch.object(runtime.signal, "signal"),
         patch.object(runtime, "start_auto_restart") as start,
     ):
-        code = runtime.ServerLifecycle(
-            settings,
-            process_control=control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(SAVE_DIR),
-        ).run()
+        code = (
+            runtime.ServerLifecycle(
+                settings,
+                process_control=control,
+                lifecycle_io=io,
+                save_directories=SaveDirectories(SAVE_DIR),
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN the factory is told to validate the schedule but not start a controller
     assert code == 0
@@ -821,7 +843,7 @@ def test_lifecycle_starts_auto_restart_when_enabled() -> None:
         patch.object(runtime.signal, "signal"),
         patch.object(runtime, "start_auto_restart") as start,
     ):
-        code = lifecycle.run()
+        code = lifecycle.run().exit_code
 
     # THEN the controller is started with the lifecycle's evidence and request seam
     assert code == 0
@@ -829,7 +851,7 @@ def test_lifecycle_starts_auto_restart_when_enabled() -> None:
     kwargs = start.call_args.kwargs
     assert kwargs["stop_event"] is not None
     assert kwargs["players_present"]() is False
-    assert callable(kwargs["request_restart"])
+    assert callable(kwargs["request_relaunch"])
 
 
 def test_recovery_request_does_not_mask_a_crash() -> None:
@@ -844,15 +866,14 @@ def test_recovery_request_does_not_mask_a_crash() -> None:
         lifecycle_io=io,
         save_directories=SaveDirectories(SAVE_DIR),
     )
-    control.on_start = lifecycle.request_recovery_restart
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.RECOVERY))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        outcome = lifecycle.run()
 
     # THEN the unexpected exit wins and runs the emergency backup
-    assert code == 9
-    assert lifecycle.recovery_restart_requested is False
+    assert outcome == LifecycleOutcome(9)
     assert io.backups == [BackupRequest.for_trigger(Trigger.CRASH)]
     assert "clear_pid" in events
 
@@ -869,17 +890,41 @@ def test_scheduled_request_does_not_mask_a_crash() -> None:
         lifecycle_io=io,
         save_directories=SaveDirectories(SAVE_DIR),
     )
-    control.on_start = lifecycle.request_scheduled_restart
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.RESTART))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        outcome = lifecycle.run()
 
     # THEN the unexpected exit wins and runs the emergency backup
-    assert code == 9
-    assert lifecycle.scheduled_restart_requested is False
+    assert outcome == LifecycleOutcome(9)
     assert io.backups == [BackupRequest.for_trigger(Trigger.CRASH)]
     assert "clear_pid" in events
+
+
+def test_update_request_after_exit_relaunches_without_crash_backup() -> None:
+    # GIVEN a server that already exited while an update restart is queued
+    events: list[object] = []
+    process = FakeProcess(returncode=9)
+    control = FakeProcessControl(process, events)
+    io = FakeLifecycleIO(events)
+    target = ManifestRecord("222", "05/29/2026 13:00:00")
+    lifecycle = ServerLifecycle(
+        _settings(backup_live=False, backup_cold=False, backup_emergency=True),
+        process_control=control,
+        lifecycle_io=io,
+        save_directories=SaveDirectories(SAVE_DIR),
+        active_manifest=ManifestRecord("111", "05/29/2026 12:00:00"),
+    )
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
+
+    # WHEN the lifecycle runs
+    with patch.object(runtime.signal, "signal"):
+        outcome = lifecycle.run()
+
+    # THEN the update relaunch is accepted after exit instead of the crash path
+    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
+    assert io.backups == []
 
 
 def test_rollback_request_wins_over_a_scheduled_request() -> None:
@@ -893,11 +938,11 @@ def test_rollback_request_wins_over_a_scheduled_request() -> None:
         @override
         def start_rollback(
             self,
-            rollback_request: threading.Event,
+            request_relaunch: Callable[[RelaunchIntent], None],
             stop_event: threading.Event,
         ) -> None:
             del stop_event
-            rollback_request.set()
+            request_relaunch(RelaunchIntent(RelaunchKind.ROLLBACK))
 
     io = _RollbackAtStartIO(events)
     lifecycle = ServerLifecycle(
@@ -907,16 +952,14 @@ def test_rollback_request_wins_over_a_scheduled_request() -> None:
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=active,
     )
-    control.on_start = lifecycle.request_scheduled_restart
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.RESTART))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        outcome = lifecycle.run()
 
-    # THEN rollback is accepted and the scheduled request is left alone
-    assert code == 0
-    assert lifecycle.rollback_requested is True
-    assert lifecycle.scheduled_restart_requested is False
+    # THEN rollback is accepted and the scheduled request is discarded
+    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.ROLLBACK))
 
 
 def test_update_request_wins_over_a_scheduled_request() -> None:
@@ -935,7 +978,7 @@ def test_update_request_wins_over_a_scheduled_request() -> None:
             *,
             active_manifest: ManifestRecord,
             stop_event: threading.Event,
-            restart_request: RestartRequest,
+            request_relaunch: Callable[[RelaunchIntent], None],
             is_paused: Callable[[], bool],
             pause_gate: PauseGate,
         ) -> None:
@@ -943,11 +986,11 @@ def test_update_request_wins_over_a_scheduled_request() -> None:
                 presence_gate,
                 active_manifest=active_manifest,
                 stop_event=stop_event,
-                restart_request=restart_request,
+                request_relaunch=request_relaunch,
                 is_paused=is_paused,
                 pause_gate=pause_gate,
             )
-            restart_request.request(target)
+            request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
 
     io = _UpdateAtStartIO(events)
     lifecycle = ServerLifecycle(
@@ -957,17 +1000,122 @@ def test_update_request_wins_over_a_scheduled_request() -> None:
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=active,
     )
-    control.on_start = lifecycle.request_scheduled_restart
+    control.on_start = _on_start_request(lifecycle, RelaunchIntent(RelaunchKind.RESTART))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        outcome = lifecycle.run()
 
-    # THEN the update request is accepted and the scheduled request is left alone
-    assert code == 0
-    assert lifecycle.restart_requested is True
-    assert lifecycle.restart_manifest == target
-    assert lifecycle.scheduled_restart_requested is False
+    # THEN the update request is accepted and the scheduled request is discarded
+    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
+
+
+def test_update_request_wins_over_a_rollback_request() -> None:
+    # GIVEN an update request and a rollback request before the wait
+    events: list[object] = []
+    process = FakeProcess(returncode=None)
+    control = FakeProcessControl(process, events)
+    active = ManifestRecord("111", "05/29/2026 12:00:00")
+    target = ManifestRecord("222", "05/29/2026 13:00:00")
+
+    class _UpdateAndRollbackAtStartIO(FakeLifecycleIO):
+        @override
+        def start_updater(
+            self,
+            presence_gate: PresenceGate,
+            *,
+            active_manifest: ManifestRecord,
+            stop_event: threading.Event,
+            request_relaunch: Callable[[RelaunchIntent], None],
+            is_paused: Callable[[], bool],
+            pause_gate: PauseGate,
+        ) -> None:
+            super().start_updater(
+                presence_gate,
+                active_manifest=active_manifest,
+                stop_event=stop_event,
+                request_relaunch=request_relaunch,
+                is_paused=is_paused,
+                pause_gate=pause_gate,
+            )
+            request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
+            request_relaunch(RelaunchIntent(RelaunchKind.ROLLBACK))
+
+    io = _UpdateAndRollbackAtStartIO(events)
+    lifecycle = ServerLifecycle(
+        _settings(backup_live=False, backup_cold=False, backup_emergency=False),
+        process_control=control,
+        lifecycle_io=io,
+        save_directories=SaveDirectories(SAVE_DIR),
+        active_manifest=active,
+    )
+
+    # WHEN the lifecycle runs
+    with patch.object(runtime.signal, "signal"):
+        outcome = lifecycle.run()
+
+    # THEN the update relaunch wins the target and the rollback request is discarded
+    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
+
+
+def test_lifecycle_update_restart_uses_latest_pending_manifest() -> None:
+    # GIVEN two update requests queued before the wait
+    events: list[object] = []
+    process = FakeProcess(returncode=None)
+    control = FakeProcessControl(process, events)
+    io = FakeLifecycleIO(events)
+    first_target = ManifestRecord("222", "05/29/2026 13:00:00")
+    latest_target = ManifestRecord("333", "05/29/2026 14:00:00")
+    lifecycle = ServerLifecycle(
+        _settings(backup_live=False, backup_cold=False, backup_emergency=False),
+        process_control=control,
+        lifecycle_io=io,
+        save_directories=SaveDirectories(SAVE_DIR),
+        active_manifest=ManifestRecord("111", "05/29/2026 12:00:00"),
+    )
+
+    def _request_twice() -> None:
+        lifecycle.request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=first_target))
+        lifecycle.request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=latest_target))
+
+    control.on_start = _request_twice
+
+    # WHEN the lifecycle runs
+    with patch.object(runtime.signal, "signal"):
+        outcome = lifecycle.run()
+
+    # THEN the latest update request wins
+    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=latest_target))
+
+
+def test_shutdown_wins_over_a_queued_update_request() -> None:
+    # GIVEN an update request queued during launch followed by a shutdown signal
+    events: list[object] = []
+    process = FakeProcess(returncode=None)
+    control = FakeProcessControl(process, events)
+    io = FakeLifecycleIO(events)
+    lifecycle = ServerLifecycle(
+        _settings(backup_live=False, backup_cold=False, backup_emergency=False),
+        process_control=control,
+        lifecycle_io=io,
+        save_directories=SaveDirectories(SAVE_DIR),
+        active_manifest=ManifestRecord("111", "05/29/2026 12:00:00"),
+    )
+
+    def _request_then_shutdown() -> None:
+        lifecycle.request_relaunch(
+            RelaunchIntent(RelaunchKind.UPDATE, manifest=ManifestRecord("222", "05/29/2026 13:00:00"))
+        )
+        lifecycle.request_shutdown()
+
+    control.on_start = _request_then_shutdown
+
+    # WHEN the lifecycle runs
+    with patch.object(runtime.signal, "signal"):
+        outcome = lifecycle.run()
+
+    # THEN the shutdown aborts the relaunch instead of accepting the queued update
+    assert outcome == LifecycleOutcome(0)
 
 
 def test_lifecycle_update_restart_uses_pending_manifest() -> None:
@@ -985,23 +1133,21 @@ def test_lifecycle_update_restart_uses_pending_manifest() -> None:
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=active,
     )
-    codes: list[int] = []
+    outcomes: list[LifecycleOutcome] = []
 
     # WHEN the update controller requests a restart while the lifecycle waits
     with patch.object(runtime.signal, "signal"):
-        thread = threading.Thread(target=lambda: codes.append(lifecycle.run()))
+        thread = threading.Thread(target=lambda: outcomes.append(lifecycle.run()))
         thread.start()
         assert io.updater_started.wait(timeout=1)
         assert io.active_manifest == active
-        assert io.restart_request is not None
-        io.restart_request.request(target)
+        assert io.request_relaunch is not None
+        io.request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
         thread.join(timeout=2)
 
     # THEN the lifecycle exits with the update trigger and exposes the target
     assert not thread.is_alive()
-    assert codes == [0]
-    assert lifecycle.restart_requested is True
-    assert lifecycle.restart_manifest == target
+    assert outcomes == [LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))]
     assert "updater" in events
 
 
@@ -1018,22 +1164,20 @@ def test_lifecycle_update_restart_stop_failure_exits_without_relaunch() -> None:
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=ManifestRecord("111", "05/29/2026 12:00:00"),
     )
-    codes: list[int] = []
+    outcomes: list[LifecycleOutcome] = []
 
     # WHEN an update restart is requested but the server remains alive
     with patch.object(runtime.signal, "signal"):
-        thread = threading.Thread(target=lambda: codes.append(lifecycle.run()))
+        thread = threading.Thread(target=lambda: outcomes.append(lifecycle.run()))
         thread.start()
         assert io.updater_started.wait(timeout=1)
-        assert io.restart_request is not None
-        io.restart_request.request(ManifestRecord("222", "05/29/2026 13:00:00"))
+        assert io.request_relaunch is not None
+        io.request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=ManifestRecord("222", "05/29/2026 13:00:00")))
         thread.join(timeout=2)
 
     # THEN the lifecycle exits non-zero and does not expose a relaunch target
     assert not thread.is_alive()
-    assert codes == [1]
-    assert lifecycle.restart_requested is False
-    assert lifecycle.restart_manifest is None
+    assert outcomes == [LifecycleOutcome(1)]
     assert "wine" not in events
     assert "clear_pid" not in events
 
@@ -1217,9 +1361,13 @@ def test_run_returns_crash_code() -> None:
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = ServerLifecycle(
-            settings, process_control=control, lifecycle_io=io, save_directories=SaveDirectories(SAVE_DIR)
-        ).run()
+        code = (
+            ServerLifecycle(
+                settings, process_control=control, lifecycle_io=io, save_directories=SaveDirectories(SAVE_DIR)
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN the server code is returned after the emergency backup and cleanup
     assert code == 9
@@ -1281,9 +1429,13 @@ def test_run_wires_player_hook_and_logs_join(caplog: pytest.LogCaptureFixture) -
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"), caplog.at_level("INFO", logger="enshctl.lifecycle.players"):
-        code = ServerLifecycle(
-            settings, process_control=control, lifecycle_io=io, save_directories=SaveDirectories(SAVE_DIR)
-        ).run()
+        code = (
+            ServerLifecycle(
+                settings, process_control=control, lifecycle_io=io, save_directories=SaveDirectories(SAVE_DIR)
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN the stream receives the presence hook and the join is reported
     assert code == 0
@@ -1308,9 +1460,13 @@ def test_run_suppresses_player_lines_when_output_disabled(caplog: pytest.LogCapt
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"), caplog.at_level("INFO", logger="enshctl.lifecycle.players"):
-        code = ServerLifecycle(
-            settings, process_control=control, lifecycle_io=io, save_directories=SaveDirectories(SAVE_DIR)
-        ).run()
+        code = (
+            ServerLifecycle(
+                settings, process_control=control, lifecycle_io=io, save_directories=SaveDirectories(SAVE_DIR)
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN the hook still runs but no roster line is emitted
     assert code == 0
@@ -1334,7 +1490,7 @@ def test_run_shutdown_before_start_skips_launch() -> None:
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        code = lifecycle.run().exit_code
 
     # THEN it exits cleanly without launching the server or clearing another owner's PID
     assert code == 0
@@ -1370,7 +1526,7 @@ def test_signal_handler_records_without_side_effects() -> None:
 
     # WHEN SIGTERM arrives while the server is starting
     with patch.object(runtime.signal, "signal", side_effect=_install):
-        code = lifecycle.run()
+        code = lifecycle.run().exit_code
 
     # THEN the handler only recorded the request; the main thread ran the exit
     assert code == 0
@@ -1398,7 +1554,7 @@ def test_repeated_shutdown_request_is_ignored() -> None:
 
     # THEN only one exit path runs and no PID is cleared because none was written
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        code = lifecycle.run().exit_code
     assert code == 0
     assert control.started is False
     assert events == ["wine"]
@@ -1414,12 +1570,16 @@ def test_run_cleans_up_when_pid_write_fails() -> None:
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = ServerLifecycle(
-            _settings(backup_cold=False, backup_emergency=False),
-            process_control=control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(SAVE_DIR),
-        ).run()
+        code = (
+            ServerLifecycle(
+                _settings(backup_cold=False, backup_emergency=False),
+                process_control=control,
+                lifecycle_io=io,
+                save_directories=SaveDirectories(SAVE_DIR),
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN the server is stopped and Wine cleanup still runs without clearing another owner's marker
     assert code == 1
@@ -1438,12 +1598,16 @@ def test_run_cleans_up_when_streaming_fails() -> None:
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = ServerLifecycle(
-            _settings(backup_cold=False, backup_emergency=False),
-            process_control=control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(SAVE_DIR),
-        ).run()
+        code = (
+            ServerLifecycle(
+                _settings(backup_cold=False, backup_emergency=False),
+                process_control=control,
+                lifecycle_io=io,
+                save_directories=SaveDirectories(SAVE_DIR),
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN the server is stopped and cleanup still runs
     assert code == 1
@@ -1460,12 +1624,16 @@ def test_run_launch_failure_skips_backup() -> None:
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
-        code = ServerLifecycle(
-            _settings(backup_cold=False, backup_emergency=True),
-            process_control=control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(SAVE_DIR),
-        ).run()
+        code = (
+            ServerLifecycle(
+                _settings(backup_cold=False, backup_emergency=True),
+                process_control=control,
+                lifecycle_io=io,
+                save_directories=SaveDirectories(SAVE_DIR),
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN it exits 1 with Wine cleanup but no PID clear or emergency backup
     assert code == 1
@@ -1489,7 +1657,7 @@ def test_shutdown_signal_during_exit_preserves_request() -> None:
 
     # WHEN the lifecycle observes the exit
     with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run()
+        code = lifecycle.run().exit_code
 
     # THEN the shutdown request wins over the crash path
     assert code == 0

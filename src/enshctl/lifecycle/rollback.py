@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol
 from enshctl.backup.catalog import select
 from enshctl.backup.locking import BackupLock, SystemBackupLock, backup_lock_path
 from enshctl.files import chown_tree
+from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.restore_flow import RestoreIO, RestoreOutcome, restore_transaction
 from enshctl.scheduling import format_next_run, parse_cron
 
@@ -155,14 +156,14 @@ class RollbackController:
     def __init__(
         self,
         settings: AppSettings,
-        rollback_request: threading.Event,
+        request_relaunch: Callable[[RelaunchIntent], None],
         *,
         clock: Callable[[], float] = monotonic,
         wait: Callable[[threading.Event, float], bool] | None = None,
         lock: BackupLock | None = None,
     ) -> None:
         self._settings = settings
-        self._rollback_request = rollback_request
+        self._request_relaunch = request_relaunch
         self._clock = clock
         self._wait = wait or (lambda event, timeout: event.wait(timeout))
         self._lock = lock or SystemBackupLock()
@@ -193,7 +194,7 @@ class RollbackController:
                         return
                     next_at = self._clock() + rollback_interval(self._settings)
                     continue
-                self._request_restart()
+                self._emit_relaunch()
                 return
             self._wait(self._stop_event, max(next_at - now, 1.0))
 
@@ -225,8 +226,8 @@ class RollbackController:
             if self._wait(self._stop_event, 1.0):
                 return False
 
-    def _request_restart(self) -> None:
+    def _emit_relaunch(self) -> None:
         if self._stop_event.is_set():
             return
         logger.info("Auto rollback: schedule reached, stopping server to restore %s", self._settings.rollback_file)
-        self._rollback_request.set()
+        self._request_relaunch(RelaunchIntent(RelaunchKind.ROLLBACK))
