@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from enshctl.commands import start as start_cmd
 from enshctl.config import SaveDirectories
 from enshctl.download.types import InstallError, ManifestRecord
+from enshctl.lifecycle.types import LifecycleOutcome, RelaunchIntent, RelaunchKind
 from enshctl.paths import GAME_TREE_DIR, SAVE_DIR
 from enshctl.settings import AppSettings
 from enshctl.staging import PreparedServer
@@ -91,11 +92,7 @@ def test_run_returns_lifecycle_code() -> None:
     settings = AppSettings()
     manifest = ManifestRecord("111", "05/29/2026 12:00:00")
     lifecycle = MagicMock()
-    lifecycle.run.return_value = 7
-    lifecycle.restart_requested = False
-    lifecycle.rollback_requested = False
-    lifecycle.recovery_restart_requested = False
-    lifecycle.scheduled_restart_requested = False
+    lifecycle.run.return_value = LifecycleOutcome(7)
     stage = MagicMock(return_value=_prepared(manifest))
     build_lifecycle = MagicMock(return_value=lifecycle)
 
@@ -121,11 +118,7 @@ def test_start_runs_cleanup_then_stage_then_activation() -> None:
     settings = AppSettings()
     manifest = ManifestRecord("111", "05/29/2026 12:00:00")
     lifecycle = MagicMock()
-    lifecycle.run.return_value = 0
-    lifecycle.restart_requested = False
-    lifecycle.rollback_requested = False
-    lifecycle.recovery_restart_requested = False
-    lifecycle.scheduled_restart_requested = False
+    lifecycle.run.return_value = LifecycleOutcome(0)
     manager = MagicMock()
     manager.stage.return_value = _prepared(manifest)
     manager.build_lifecycle.return_value = lifecycle
@@ -166,18 +159,9 @@ def test_start_relaunches_with_pending_manifest() -> None:
     active_saves = SaveDirectories(SAVE_DIR)
     target_saves = SaveDirectories(Path("/mnt/next/saves"))
     first = MagicMock()
-    first.run.return_value = 0
-    first.restart_requested = True
-    first.rollback_requested = False
-    first.recovery_restart_requested = False
-    first.scheduled_restart_requested = False
-    first.restart_manifest = target
+    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
     second = MagicMock()
-    second.run.return_value = 0
-    second.restart_requested = False
-    second.rollback_requested = False
-    second.recovery_restart_requested = False
-    second.scheduled_restart_requested = False
+    second.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(side_effect=[_prepared(active, active_saves), _prepared(target, target_saves)])
     build_lifecycle = MagicMock(side_effect=[first, second])
 
@@ -207,18 +191,9 @@ def test_start_relaunches_after_recovery_without_staging() -> None:
     settings = replace(AppSettings(), version="latest")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     first = MagicMock()
-    first.run.return_value = 0
-    first.restart_requested = False
-    first.rollback_requested = False
-    first.recovery_restart_requested = True
-    first.scheduled_restart_requested = False
-    first.restart_manifest = None
+    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RECOVERY))
     second = MagicMock()
-    second.run.return_value = 0
-    second.restart_requested = False
-    second.rollback_requested = False
-    second.recovery_restart_requested = False
-    second.scheduled_restart_requested = False
+    second.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(return_value=_prepared(active))
     build_lifecycle = MagicMock(side_effect=[first, second])
     activate_manifest = MagicMock(return_value=None)
@@ -249,18 +224,9 @@ def test_start_relaunches_after_scheduled_restart_without_staging() -> None:
     settings = replace(AppSettings(), version="latest")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     first = MagicMock()
-    first.run.return_value = 0
-    first.restart_requested = False
-    first.rollback_requested = False
-    first.recovery_restart_requested = False
-    first.scheduled_restart_requested = True
-    first.restart_manifest = None
+    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RESTART))
     second = MagicMock()
-    second.run.return_value = 0
-    second.restart_requested = False
-    second.rollback_requested = False
-    second.recovery_restart_requested = False
-    second.scheduled_restart_requested = False
+    second.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(return_value=_prepared(active))
     build_lifecycle = MagicMock(side_effect=[first, second])
     activate_manifest = MagicMock(return_value=None)
@@ -291,11 +257,7 @@ def test_start_does_not_relaunch_after_recovery_stop_failure() -> None:
     settings = replace(AppSettings(), version="latest")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     lifecycle = MagicMock()
-    lifecycle.run.return_value = 1
-    lifecycle.restart_requested = False
-    lifecycle.rollback_requested = False
-    lifecycle.recovery_restart_requested = True
-    lifecycle.scheduled_restart_requested = False
+    lifecycle.run.return_value = LifecycleOutcome(1, RelaunchIntent(RelaunchKind.RECOVERY))
     stage = MagicMock(return_value=_prepared(active))
     build_lifecycle = MagicMock(return_value=lifecycle)
 
@@ -320,11 +282,7 @@ def test_start_does_not_relaunch_after_scheduled_stop_failure() -> None:
     settings = replace(AppSettings(), version="latest")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     lifecycle = MagicMock()
-    lifecycle.run.return_value = 1
-    lifecycle.restart_requested = False
-    lifecycle.rollback_requested = False
-    lifecycle.recovery_restart_requested = False
-    lifecycle.scheduled_restart_requested = True
+    lifecycle.run.return_value = LifecycleOutcome(1, RelaunchIntent(RelaunchKind.RESTART))
     stage = MagicMock(return_value=_prepared(active))
     build_lifecycle = MagicMock(return_value=lifecycle)
 
@@ -349,11 +307,7 @@ def test_start_aborts_recovery_relaunch_after_shutdown() -> None:
     settings = replace(AppSettings(), version="latest")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     lifecycle = MagicMock()
-    lifecycle.run.return_value = 0
-    lifecycle.restart_requested = False
-    lifecycle.rollback_requested = False
-    lifecycle.recovery_restart_requested = True
-    lifecycle.scheduled_restart_requested = False
+    lifecycle.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RECOVERY))
     stage = MagicMock(return_value=_prepared(active))
     build_lifecycle = MagicMock()
 
@@ -392,12 +346,7 @@ def test_start_returns_one_when_update_relaunch_fails() -> None:
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     target = ManifestRecord("222", "05/29/2026 13:00:00")
     first = MagicMock()
-    first.run.return_value = 0
-    first.restart_requested = True
-    first.rollback_requested = False
-    first.recovery_restart_requested = False
-    first.scheduled_restart_requested = False
-    first.restart_manifest = target
+    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
     stage = MagicMock(side_effect=[_prepared(active), InstallError("update install failed")])
     build_lifecycle = MagicMock(return_value=first)
 
@@ -421,11 +370,7 @@ def test_start_warns_on_mods_when_auto_update_is_active(caplog: pytest.LogCaptur
     settings = replace(AppSettings(), version="latest")
     manifest = ManifestRecord("111", "05/29/2026 12:00:00")
     lifecycle = MagicMock()
-    lifecycle.run.return_value = 0
-    lifecycle.restart_requested = False
-    lifecycle.rollback_requested = False
-    lifecycle.recovery_restart_requested = False
-    lifecycle.scheduled_restart_requested = False
+    lifecycle.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(return_value=_prepared(manifest))
     build_lifecycle = MagicMock(return_value=lifecycle)
 
@@ -449,11 +394,7 @@ def test_start_skips_mod_warning_when_auto_update_is_inactive(caplog: pytest.Log
     settings = replace(AppSettings(), version="123")
     manifest = ManifestRecord("123", "05/29/2026 12:00:00")
     lifecycle = MagicMock()
-    lifecycle.run.return_value = 0
-    lifecycle.restart_requested = False
-    lifecycle.rollback_requested = False
-    lifecycle.recovery_restart_requested = False
-    lifecycle.scheduled_restart_requested = False
+    lifecycle.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(return_value=_prepared(manifest))
     build_lifecycle = MagicMock(return_value=lifecycle)
 

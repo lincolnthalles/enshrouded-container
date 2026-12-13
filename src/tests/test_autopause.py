@@ -12,6 +12,7 @@ from enshctl.lifecycle.autopause import AutoPauseController
 from enshctl.lifecycle.control import AutoPauseStatus, ControlFiles
 from enshctl.lifecycle.pause_gate import PauseGate
 from enshctl.lifecycle.saves import SaveSignature
+from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.lifecycle.wake import WakeEvent
 from enshctl.presence import MAX_SESSION_MACHINES, PresenceGate, PresenceTracker
 from enshctl.settings import AppSettings, WakeDenyList
@@ -204,7 +205,7 @@ def _controller(
     save_probe: Callable[[Path], SaveSignature | None] | None = None,
     settings: AppSettings | None = None,
     pause_gate: PauseGate | None = None,
-    request_recovery_restart: Callable[[], None] | None = None,
+    request_relaunch: Callable[[RelaunchIntent], None] | None = None,
 ) -> AutoPauseController:
     return AutoPauseController(
         settings=settings or _settings(),
@@ -218,7 +219,7 @@ def _controller(
         wake_source=wake,
         pause_gate=pause_gate or PauseGate(),
         stream_healthy=stream_healthy,
-        request_recovery_restart=request_recovery_restart or (lambda: None),
+        request_relaunch=request_relaunch or (lambda _intent: None),
         clock=driver.clock,
         wall_clock=driver.wall_clock,
         wait=driver.wait,
@@ -1024,7 +1025,7 @@ def test_repeated_session_failure_after_wake_requests_one_recovery_restart(tmp_p
     wake = _Wake()
     wake.event = WakeEvent("192.0.2.1", 40000, 10, "a2s")
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     injected = False
     failures = [
         "Session failed for peer 0(7) with error 4003",
@@ -1047,14 +1048,14 @@ def test_repeated_session_failure_after_wake_requests_one_recovery_restart(tmp_p
         process=process,
         control=control,
         wake=wake,
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
     _run(controller, driver)
 
     # THEN exactly one recovery restart is requested and the controller stops
-    assert restarts == ["restart"]
+    assert restarts == [RelaunchIntent(RelaunchKind.RECOVERY)]
     assert process.suspended == 1
     assert controller.state == "stopping"
 
@@ -1069,7 +1070,7 @@ def test_generic_session_failures_after_wake_request_one_recovery_restart(tmp_pa
     wake = _Wake()
     wake.event = WakeEvent("192.0.2.1", 40000, 10, "a2s")
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     injected = False
 
     def _inject_after_resume() -> None:
@@ -1090,14 +1091,14 @@ def test_generic_session_failures_after_wake_request_one_recovery_restart(tmp_pa
         process=process,
         control=control,
         wake=wake,
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
     _run(controller, driver)
 
     # THEN the two generic failures request one recovery restart
-    assert restarts == ["restart"]
+    assert restarts == [RelaunchIntent(RelaunchKind.RECOVERY)]
     assert process.suspended == 1
     assert controller.state == "stopping"
 
@@ -1112,7 +1113,7 @@ def test_recovery_steam_id_filter_ignores_unlisted_failures(tmp_path: Path) -> N
     wake = _Wake()
     wake.event = WakeEvent("192.0.2.1", 40000, 10, "a2s")
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     injected = False
 
     def _inject_after_resume() -> None:
@@ -1134,7 +1135,7 @@ def test_recovery_steam_id_filter_ignores_unlisted_failures(tmp_path: Path) -> N
         control=control,
         wake=wake,
         settings=replace(_settings(), auto_pause_recovery_allowed_steam_ids=("76561190000000001",)),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
@@ -1155,7 +1156,7 @@ def test_recovery_steam_id_filter_accepts_listed_failures(tmp_path: Path) -> Non
     wake = _Wake()
     wake.event = WakeEvent("192.0.2.1", 40000, 10, "a2s")
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     injected = False
 
     def _inject_after_resume() -> None:
@@ -1177,14 +1178,14 @@ def test_recovery_steam_id_filter_accepts_listed_failures(tmp_path: Path) -> Non
         control=control,
         wake=wake,
         settings=replace(_settings(), auto_pause_recovery_allowed_steam_ids=("76561190000000001",)),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
     _run(controller, driver)
 
     # THEN the listed failures request one recovery restart
-    assert restarts == ["restart"]
+    assert restarts == [RelaunchIntent(RelaunchKind.RECOVERY)]
     assert controller.state == "stopping"
 
 
@@ -1199,7 +1200,7 @@ def test_recovery_steam_id_filter_survives_unlisted_failures(tmp_path: Path) -> 
     wake = _Wake()
     wake.event = WakeEvent("192.0.2.1", 40000, 10, "a2s")
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     injected = False
 
     def _inject_after_resume() -> None:
@@ -1225,14 +1226,14 @@ def test_recovery_steam_id_filter_survives_unlisted_failures(tmp_path: Path) -> 
         control=control,
         wake=wake,
         settings=replace(_settings(), auto_pause_recovery_allowed_steam_ids=recovery_allowed_steam_ids),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
     _run(controller, driver)
 
     # THEN the listed pair survives the unlisted noise and requests one restart
-    assert restarts == ["restart"]
+    assert restarts == [RelaunchIntent(RelaunchKind.RECOVERY)]
     assert controller.state == "stopping"
 
 
@@ -1247,7 +1248,7 @@ def test_recovery_steam_id_filter_ignores_unknown_accounts(tmp_path: Path) -> No
     wake = _Wake()
     wake.event = WakeEvent("192.0.2.1", 40000, 10, "a2s")
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     injected = False
 
     def _inject_after_resume() -> None:
@@ -1267,7 +1268,7 @@ def test_recovery_steam_id_filter_ignores_unknown_accounts(tmp_path: Path) -> No
         control=control,
         wake=wake,
         settings=replace(_settings(), auto_pause_recovery_allowed_steam_ids=recovery_allowed_steam_ids),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
@@ -1288,7 +1289,7 @@ def test_single_session_failure_after_wake_does_not_restart(tmp_path: Path) -> N
     wake = _Wake()
     wake.event = WakeEvent("192.0.2.1", 40000, 10, "a2s")
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     injected = False
 
     def _inject_after_resume() -> None:
@@ -1306,7 +1307,7 @@ def test_single_session_failure_after_wake_does_not_restart(tmp_path: Path) -> N
         process=process,
         control=control,
         wake=wake,
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
@@ -1328,7 +1329,7 @@ def test_completed_join_after_wake_disarms_the_session_failure_guard(tmp_path: P
     wake = _Wake()
     wake.event = WakeEvent("192.0.2.1", 40000, 10, "a2s")
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     injected = False
 
     def _inject_after_resume() -> None:
@@ -1348,7 +1349,7 @@ def test_completed_join_after_wake_disarms_the_session_failure_guard(tmp_path: P
         process=process,
         control=control,
         wake=wake,
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
@@ -1370,7 +1371,7 @@ def test_manual_resume_arms_the_session_failure_guard(
     _empty_session(tracker)
     process = _Process()
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
 
     def _inject_two_failures() -> None:
         tracker.observe("Session failed for peer 0(7) with error 4003", now=driver.now)
@@ -1385,7 +1386,7 @@ def test_manual_resume_arms_the_session_failure_guard(
         control=control,
         wake=_Wake(),
         settings=replace(_settings(), auto_pause_idle_timeout=0),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the operator resumes and two session failure lines arrive
@@ -1393,7 +1394,7 @@ def test_manual_resume_arms_the_session_failure_guard(
         _run(controller, driver)
 
     # THEN the guard requests one recovery restart and names the evidence
-    assert restarts == ["restart"]
+    assert restarts == [RelaunchIntent(RelaunchKind.RECOVERY)]
     assert "Auto Pause: requesting a recovery restart after repeated session errors" in caplog.text
     assert "(4003)" not in caplog.text
 
@@ -1406,7 +1407,7 @@ def test_disable_resume_does_not_arm_the_session_failure_guard(tmp_path: Path) -
     _empty_session(tracker)
     process = _Process()
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     phase = {"disabled": False, "injected": False}
 
     def _drive() -> None:
@@ -1426,7 +1427,7 @@ def test_disable_resume_does_not_arm_the_session_failure_guard(tmp_path: Path) -
         process=process,
         control=control,
         wake=_Wake(),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the disabled marker resumes the tree and session failure lines arrive
@@ -1445,7 +1446,7 @@ def test_stream_end_while_active_disarms_the_session_failure_guard(tmp_path: Pat
     _empty_session(tracker)
     process = _Process()
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     healthy = True
 
     def _fail_after_resume() -> None:
@@ -1464,7 +1465,7 @@ def test_stream_end_while_active_disarms_the_session_failure_guard(tmp_path: Pat
         wake=_Wake(),
         settings=replace(_settings(), auto_pause_idle_timeout=0),
         stream_healthy=lambda: healthy,
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the stream ends after resume and session failure lines arrive
@@ -1483,7 +1484,7 @@ def test_session_failures_outside_the_window_do_not_restart(tmp_path: Path) -> N
     _empty_session(tracker)
     process = _Process()
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
     first_failure_at: float | None = None
     injected_late = False
 
@@ -1509,7 +1510,7 @@ def test_session_failures_outside_the_window_do_not_restart(tmp_path: Path) -> N
         control=control,
         wake=_Wake(),
         settings=replace(_settings(), auto_pause_idle_timeout=0),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the two session failures are more than 60 seconds apart
@@ -1528,7 +1529,7 @@ def test_session_failure_window_uses_failure_spacing_not_evaluation_time(tmp_pat
     _empty_session(tracker)
     process = _Process()
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
 
     def _inject_spaced_failures() -> None:
         first_at = driver.now
@@ -1545,14 +1546,14 @@ def test_session_failure_window_uses_failure_spacing_not_evaluation_time(tmp_pat
         control=control,
         wake=_Wake(),
         settings=replace(_settings(), auto_pause_idle_timeout=0),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller evaluates the pair
     _run(controller, driver)
 
     # THEN the 59-second spacing triggers even though evaluation is later
-    assert restarts == ["restart"]
+    assert restarts == [RelaunchIntent(RelaunchKind.RECOVERY)]
 
 
 def test_session_failures_before_resume_do_not_restart(tmp_path: Path) -> None:
@@ -1565,7 +1566,7 @@ def test_session_failures_before_resume_do_not_restart(tmp_path: Path) -> None:
     tracker.observe("Session failed for peer 0(7) with error 4003", now=0)
     process = _Process()
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
 
     driver.on_wait = _pause_then_resume(driver, control, process, lambda: None)
     controller = _controller(
@@ -1576,7 +1577,7 @@ def test_session_failures_before_resume_do_not_restart(tmp_path: Path) -> None:
         control=control,
         wake=_Wake(),
         settings=replace(_settings(), auto_pause_idle_timeout=0),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller pauses and resumes without new failures
@@ -1594,7 +1595,7 @@ def test_shutdown_resume_disarms_the_session_failure_guard(tmp_path: Path) -> No
     _empty_session(tracker)
     process = _Process()
     control = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
 
     def _shutdown_after_resume() -> None:
         controller.resume_for_shutdown()
@@ -1609,7 +1610,7 @@ def test_shutdown_resume_disarms_the_session_failure_guard(tmp_path: Path) -> No
         control=control,
         wake=_Wake(),
         settings=replace(_settings(), auto_pause_idle_timeout=0),
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
     driver.on_wait = _pause_then_resume(driver, control, process, _shutdown_after_resume)
 
@@ -1626,7 +1627,7 @@ def test_session_failure_during_resume_requests_restart(tmp_path: Path) -> None:
     tracker = _tracker(driver)
     _ready(tracker)
     _empty_session(tracker)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
 
     def _fail_during_resume() -> None:
         tracker.observe("Session failed for peer 0(7) with error 4003", now=driver.now)
@@ -1643,14 +1644,14 @@ def test_session_failure_during_resume_requests_restart(tmp_path: Path) -> None:
         process=process,
         control=control,
         wake=wake,
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs
     _run(controller, driver)
 
     # THEN the failures inside the resume window still trigger the guard
-    assert restarts == ["restart"]
+    assert restarts == [RelaunchIntent(RelaunchKind.RECOVERY)]
 
 
 def test_completed_join_during_resume_disarms_the_session_failure_guard(tmp_path: Path) -> None:
@@ -1659,7 +1660,7 @@ def test_completed_join_during_resume_disarms_the_session_failure_guard(tmp_path
     tracker = _tracker(driver)
     _ready(tracker)
     _empty_session(tracker)
-    restarts: list[str] = []
+    restarts: list[RelaunchIntent] = []
 
     def _join_during_resume() -> None:
         tracker.observe("Remote player added. Player handle: 0(7)", now=driver.now)
@@ -1686,7 +1687,7 @@ def test_completed_join_during_resume_disarms_the_session_failure_guard(tmp_path
         process=process,
         control=control,
         wake=wake,
-        request_recovery_restart=lambda: restarts.append("restart"),
+        request_relaunch=restarts.append,
     )
 
     # WHEN the controller runs

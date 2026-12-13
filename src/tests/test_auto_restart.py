@@ -9,6 +9,7 @@ from enshctl.lifecycle.auto_restart import (
     AutoRestartController,
     start_auto_restart,
 )
+from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.scheduling import parse_schedule
 from enshctl.settings import AppSettings
 
@@ -28,6 +29,7 @@ class _Harness:
         self.wall_start = wall_start or datetime(2026, 5, 30, 8, 0, tzinfo=UTC)
         self.players = players
         self.requests = 0
+        self.intents: list[RelaunchIntent] = []
         self.requested_at: float | None = None
         self.stop_event = threading.Event()
         self.on_wait: Callable[[_Harness], None] | None = None
@@ -41,8 +43,9 @@ class _Harness:
     def players_present(self) -> bool:
         return self.players
 
-    def request(self) -> None:
+    def request(self, intent: RelaunchIntent) -> None:
         self.requests += 1
+        self.intents.append(intent)
         self.requested_at = self.monotonic
 
     def wait(self, event: threading.Event, timeout: float) -> bool:
@@ -58,7 +61,7 @@ def _controller(harness: _Harness, *, expression: str, max_delay: int = 3600) ->
         expression=expression,
         max_delay=max_delay,
         players_present=harness.players_present,
-        request_restart=harness.request,
+        request_relaunch=harness.request,
         clock=harness.clock,
         wall_clock=harness.wall,
         wait=harness.wait,
@@ -74,7 +77,7 @@ def test_disabled_starts_no_controller() -> None:
         settings,
         stop_event=threading.Event(),
         players_present=lambda: False,
-        request_restart=lambda: None,
+        request_relaunch=lambda _intent: None,
     )
 
     # THEN no thread starts
@@ -91,7 +94,7 @@ def test_empty_schedule_logs_an_error_and_starts_nothing(caplog: pytest.LogCaptu
             settings,
             stop_event=threading.Event(),
             players_present=lambda: False,
-            request_restart=lambda: None,
+            request_relaunch=lambda _intent: None,
         )
 
     # THEN it fails closed with an error naming the setting
@@ -109,7 +112,7 @@ def test_invalid_schedule_logs_an_error_and_starts_nothing(caplog: pytest.LogCap
             settings,
             stop_event=threading.Event(),
             players_present=lambda: False,
-            request_restart=lambda: None,
+            request_relaunch=lambda _intent: None,
         )
 
     # THEN it fails closed with an error naming the setting
@@ -127,7 +130,7 @@ def test_impossible_schedule_logs_an_error_and_starts_nothing(caplog: pytest.Log
             settings,
             stop_event=threading.Event(),
             players_present=lambda: False,
-            request_restart=lambda: None,
+            request_relaunch=lambda _intent: None,
             wall_clock=lambda: datetime(2026, 5, 30, 8, 0, tzinfo=UTC),
         )
 
@@ -148,7 +151,7 @@ def test_frequent_schedule_warns_and_starts(caplog: pytest.LogCaptureFixture) ->
             settings,
             stop_event=stop_event,
             players_present=lambda: False,
-            request_restart=lambda: None,
+            request_relaunch=lambda _intent: None,
         )
 
     # THEN it warns but still starts
@@ -167,7 +170,7 @@ def test_rollback_suppresses_the_controller_with_a_warning(caplog: pytest.LogCap
             settings,
             stop_event=threading.Event(),
             players_present=lambda: False,
-            request_restart=lambda: None,
+            request_relaunch=lambda _intent: None,
             rollback_active=True,
         )
 
@@ -186,7 +189,7 @@ def test_rollback_does_not_hide_an_invalid_schedule(caplog: pytest.LogCaptureFix
             settings,
             stop_event=threading.Event(),
             players_present=lambda: False,
-            request_restart=lambda: None,
+            request_relaunch=lambda _intent: None,
             rollback_active=True,
         )
 
@@ -207,7 +210,7 @@ def test_valid_schedule_logs_the_next_run(caplog: pytest.LogCaptureFixture) -> N
             settings,
             stop_event=stop_event,
             players_present=lambda: False,
-            request_restart=lambda: None,
+            request_relaunch=lambda _intent: None,
             wall_clock=lambda: datetime(2026, 5, 30, 8, 0, tzinfo=UTC),
         )
 
@@ -243,6 +246,7 @@ def test_due_restart_requests_when_no_players_are_present() -> None:
 
     # THEN it requests one restart
     assert harness.requests == 1
+    assert harness.intents == [RelaunchIntent(RelaunchKind.RESTART)]
 
 
 def test_players_delay_the_restart_until_they_leave(caplog: pytest.LogCaptureFixture) -> None:
@@ -340,7 +344,7 @@ def test_controller_failure_is_logged_without_a_restart(caplog: pytest.LogCaptur
         expression="@every 10s",
         max_delay=60,
         players_present=_fail,
-        request_restart=harness.request,
+        request_relaunch=harness.request,
         clock=harness.clock,
         wall_clock=harness.wall,
         wait=harness.wait,

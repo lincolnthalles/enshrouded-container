@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from enshctl.lifecycle.control import AutoPauseStatus, ControlFiles
 from enshctl.lifecycle.saves import SaveSignature, newest_save_signature
+from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.presence import PresenceGate, PresenceIntent, PresenceWarning, VetoCategory
 
 if TYPE_CHECKING:
@@ -73,7 +74,7 @@ class AutoPauseController:
         wake_source: WakeSource,
         pause_gate: PauseGate,
         stream_healthy: Callable[[], bool],
-        request_recovery_restart: Callable[[], None],
+        request_relaunch: Callable[[RelaunchIntent], None],
         clock: Callable[[], float] = monotonic,
         wall_clock: Callable[[], float] = time.time,
         wait: Callable[[threading.Event, float], bool] | None = None,
@@ -91,7 +92,7 @@ class AutoPauseController:
         self._wake_source = wake_source
         self._pause_gate = pause_gate
         self._stream_healthy = stream_healthy
-        self._request_recovery_restart = request_recovery_restart
+        self._request_relaunch = request_relaunch
         self._clock = clock
         self._wall_clock = wall_clock
         self._wait = wait or (lambda event, timeout: event.wait(timeout))
@@ -500,7 +501,7 @@ class AutoPauseController:
         self._state = STOPPING
         self._latch.set()
         self._write_status(force=True)
-        self._request_recovery_restart()
+        self._request_relaunch(RelaunchIntent(RelaunchKind.RECOVERY))
 
     def _probe_a2s(self) -> bool:
         if self._a2s is None:

@@ -17,7 +17,15 @@ from enshctl.lifecycle.io import LifecycleIO, ProcessControl, SystemLifecycleIO,
 from enshctl.lifecycle.pause_gate import PauseGate
 from enshctl.lifecycle.players import PlayerReporter
 from enshctl.lifecycle.rollback import is_rollback_active
-from enshctl.lifecycle.types import ExitRequest, PauseControl, RestartRequest, ServerProcess
+from enshctl.lifecycle.types import (
+    RELAUNCH_PRECEDENCE,
+    ExitRequest,
+    LifecycleOutcome,
+    PauseControl,
+    RelaunchIntent,
+    RelaunchKind,
+    ServerProcess,
+)
 from enshctl.lifecycle.wake import build_wake_source
 from enshctl.paths import AUTOPAUSE_DIR
 from enshctl.presence import PresenceGate, PresenceIntent, PresenceTracker
@@ -31,6 +39,13 @@ if TYPE_CHECKING:
     from enshctl.settings import AppSettings
 
 logger = logging.getLogger(__name__)
+
+_RELAUNCH_STOP_FAILURES = {
+    Trigger.UPDATE: "Update restart could not stop the server; skipping backup and cleanup",
+    Trigger.ROLLBACK: "Auto rollback: server did not stop; not relaunching",
+    Trigger.RECOVERY: "Recovery restart: server did not stop; not relaunching",
+    Trigger.RESTART: "Scheduled restart: server did not stop; not relaunching",
+}
 
 
 def exit_server(
@@ -51,17 +66,9 @@ def exit_server(
         _best_effort(pause_control.stop, "Auto Pause stop")
         _best_effort(pause_control.resume_for_shutdown, "Auto Pause resume")
     stopped = _stop_server(process_handle, settings=settings, process_control=process_control)
-    if request.trigger is Trigger.UPDATE and not stopped:
-        logger.error("Update restart could not stop the server; skipping backup and cleanup")
-        return 1
-    if request.trigger is Trigger.ROLLBACK and not stopped:
-        logger.error("Auto rollback: server did not stop; not relaunching")
-        return 1
-    if request.trigger is Trigger.RECOVERY and not stopped:
-        logger.error("Recovery restart: server did not stop; not relaunching")
-        return 1
-    if request.trigger is Trigger.RESTART and not stopped:
-        logger.error("Scheduled restart: server did not stop; not relaunching")
+    stop_failure = _RELAUNCH_STOP_FAILURES.get(request.trigger) if request.trigger is not None else None
+    if not stopped and stop_failure is not None:
+        logger.error(stop_failure)
         return 1
     _run_triggered_backup(request.trigger, settings=settings, lifecycle_io=lifecycle_io)
     _best_effort(lifecycle_io.cleanup_wine, "Wine cleanup")
@@ -170,15 +177,10 @@ class ServerLifecycle:
         self._request: ExitRequest | None = None
         self._stop_event = threading.Event()
         self._shutdown_event = shutdown_event if shutdown_event is not None else threading.Event()
-        self._restart_request = RestartRequest()
-        self._restart_manifest: ManifestRecord | None = None
-        self._restart_requested = False
-        self._recovery_restart = threading.Event()
-        self._recovery_restart_requested = False
-        self._scheduled_restart = threading.Event()
-        self._scheduled_restart_requested = False
-        self._rollback_event = threading.Event()
-        self._rollback_requested = False
+        self._pending_relaunches: list[RelaunchIntent] = []
+        self._relaunch_lock = threading.Lock()
+        self._relaunch_intent: RelaunchIntent | None = None
+        self._outcome: LifecycleOutcome | None = None
         self._pause_gate = PauseGate()
         self._shutdown_requested = False
         self._stream_thread: threading.Thread | None = None
@@ -202,34 +204,13 @@ class ServerLifecycle:
         if self._request is None:
             self._request = ExitRequest(trigger, 0)
 
-    @property
-    def restart_requested(self) -> bool:
-        return self._restart_requested
+    def request_relaunch(self, intent: RelaunchIntent) -> None:
+        """Queue one relaunch request from a background producer thread."""
+        with self._relaunch_lock:
+            self._pending_relaunches.append(intent)
 
-    @property
-    def restart_manifest(self) -> ManifestRecord | None:
-        return self._restart_manifest
-
-    @property
-    def recovery_restart_requested(self) -> bool:
-        return self._recovery_restart_requested
-
-    def request_recovery_restart(self) -> None:
-        self._recovery_restart.set()
-
-    @property
-    def scheduled_restart_requested(self) -> bool:
-        return self._scheduled_restart_requested
-
-    def request_scheduled_restart(self) -> None:
-        self._scheduled_restart.set()
-
-    @property
-    def rollback_requested(self) -> bool:
-        return self._rollback_requested
-
-    def run(self) -> int:
-        """Launch, supervise, and exit the server; return the process exit code."""
+    def run(self) -> LifecycleOutcome:
+        """Launch, supervise, and exit the server; return the exit code and accepted relaunch."""
         self._install_signal_handlers()
         process_handle: ServerProcess | None = None
         try:
@@ -264,17 +245,17 @@ class ServerLifecycle:
                     presence_gate,
                     active_manifest=self._active_manifest,
                     stop_event=self._stop_event,
-                    restart_request=self._restart_request,
+                    request_relaunch=self.request_relaunch,
                     is_paused=self._control_files.is_paused,
                     pause_gate=self._pause_gate,
                 )
-            self._lifecycle_io.start_rollback(self._rollback_event, self._stop_event)
+            self._lifecycle_io.start_rollback(self.request_relaunch, self._stop_event)
             if self._settings.auto_restart_enabled:
                 start_auto_restart(
                     self._settings,
                     stop_event=self._stop_event,
                     players_present=lambda: not presence_gate.evaluate(PresenceIntent.RESTART).is_allowed,
-                    request_restart=self.request_scheduled_restart,
+                    request_relaunch=self.request_relaunch,
                     rollback_active=is_rollback_active(self._settings),
                 )
             if self._settings.log_tail:
@@ -291,8 +272,7 @@ class ServerLifecycle:
                 Trigger.CRASH if process_handle is not None else None,
                 1,
             )
-            self._finish(process_handle)
-            return self._exit_code
+            return self._finish(process_handle)
         return self._finish(process_handle)
 
     def _prepare_auto_pause(self) -> None:
@@ -330,7 +310,7 @@ class ServerLifecycle:
             wake_source=wake_source,
             pause_gate=self._pause_gate,
             stream_healthy=stream_thread.is_alive,
-            request_recovery_restart=self.request_recovery_restart,
+            request_relaunch=self.request_relaunch,
         )
 
     def _install_signal_handlers(self) -> None:
@@ -345,22 +325,8 @@ class ServerLifecycle:
             if self._shutdown_event.is_set():
                 self._record_shutdown(Trigger.SHUTDOWN)
                 break
-            if self._restart_request.event.is_set():
-                self._accept_restart_request()
-                if self._request is not None and not self._rollback_event.is_set():
-                    break
-            if self._rollback_event.is_set():
-                self._accept_rollback_request()
-                if self._request is not None:
-                    break
-            if self._recovery_restart.is_set() and process_handle.poll() is None:
-                self._accept_recovery_restart()
-                if self._request is not None:
-                    break
-            if self._scheduled_restart.is_set() and process_handle.poll() is None:
-                self._accept_scheduled_restart()
-                if self._request is not None:
-                    break
+            if self._take_relaunch(process_handle) is not None:
+                break
             if process_handle.poll() is not None:
                 exit_code = process_handle.wait()
                 if not self._shutdown_requested and self._request is None:
@@ -371,36 +337,32 @@ class ServerLifecycle:
                 break
             self._shutdown_event.wait(timeout=0.5)
 
-    def _accept_restart_request(self) -> None:
-        manifest = self._restart_request.consume()
-        if manifest is None:
-            logger.error("Auto Update: restart request had no pending Manifest; ignoring")
-            return
-        self._restart_manifest = manifest
-        self._restart_requested = True
-        self._request = ExitRequest(Trigger.UPDATE, 0)
+    def _take_relaunch(self, process_handle: ServerProcess) -> RelaunchIntent | None:
+        with self._relaunch_lock:
+            pending = self._pending_relaunches
+            self._pending_relaunches = []
+        if not pending:
+            return None
+        latest: dict[RelaunchKind, RelaunchIntent] = {}
+        for intent in pending:
+            latest[intent.kind] = intent
+        if self._request is not None:
+            return None
+        alive = process_handle.poll() is None
+        for kind in RELAUNCH_PRECEDENCE:
+            intent = latest.get(kind)
+            if intent is None:
+                continue
+            if not alive and not kind.may_accept_after_exit:
+                continue
+            self._relaunch_intent = intent
+            self._request = ExitRequest(kind.trigger, 0)
+            return intent
+        return None
 
-    def _accept_rollback_request(self) -> None:
-        self._rollback_event.clear()
-        self._rollback_requested = True
-        if self._request is None:
-            self._request = ExitRequest(Trigger.ROLLBACK, 0)
-
-    def _accept_recovery_restart(self) -> None:
-        self._recovery_restart.clear()
-        self._recovery_restart_requested = True
-        if self._request is None:
-            self._request = ExitRequest(Trigger.RECOVERY, 0)
-
-    def _accept_scheduled_restart(self) -> None:
-        self._scheduled_restart.clear()
-        self._scheduled_restart_requested = True
-        if self._request is None:
-            self._request = ExitRequest(Trigger.RESTART, 0)
-
-    def _finish(self, process_handle: ServerProcess | None) -> int:
+    def _finish(self, process_handle: ServerProcess | None) -> LifecycleOutcome:
         if self._finished:
-            return self._exit_code
+            return self._outcome or LifecycleOutcome(exit_code=self._exit_code)
         self._finished = True
         request = self._request or ExitRequest(Trigger.CRASH, 1)
         self._exit_code = exit_server(
@@ -413,26 +375,14 @@ class ServerLifecycle:
             pause_control=self._pause_control,
             clear_pid=self._pid_written,
         )
-        if request.trigger is Trigger.UPDATE and process_handle is not None and process_handle.poll() is None:
-            logger.error("Auto Update: server did not stop; not relaunching")
-            self._restart_requested = False
-            self._restart_manifest = None
-            self._exit_code = 1
-        if request.trigger is Trigger.ROLLBACK and process_handle is not None and process_handle.poll() is None:
-            self._rollback_requested = False
-            self._restart_requested = False
-            self._restart_manifest = None
-            self._exit_code = 1
-        if request.trigger is Trigger.RECOVERY and process_handle is not None and process_handle.poll() is None:
-            self._recovery_restart_requested = False
-            self._exit_code = 1
-        if request.trigger is Trigger.RESTART and process_handle is not None and process_handle.poll() is None:
-            self._scheduled_restart_requested = False
-            self._exit_code = 1
         if self._stream_thread is not None:
             self._stream_thread.join(timeout=5)
         if self._log_thread is not None:
             self._log_thread.join(timeout=5)
         if self._reporter_thread is not None:
             self._reporter_thread.join(timeout=5)
-        return self._exit_code
+        relaunch = self._relaunch_intent
+        if relaunch is not None and (self._exit_code != 0 or request.trigger is not relaunch.kind.trigger):
+            relaunch = None
+        self._outcome = LifecycleOutcome(exit_code=self._exit_code, relaunch=relaunch)
+        return self._outcome

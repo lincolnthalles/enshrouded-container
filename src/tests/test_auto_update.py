@@ -9,7 +9,7 @@ from unittest.mock import patch
 from enshctl.download.types import ManifestRecord
 from enshctl.lifecycle.auto_update import AutoUpdateController, is_auto_update_active
 from enshctl.lifecycle.pause_gate import PauseGate
-from enshctl.lifecycle.types import RestartRequest
+from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.presence import PresenceGate, PresenceTracker
 from enshctl.settings import AppSettings
 
@@ -66,7 +66,7 @@ def _controller(
     active: ManifestRecord | None = None,
     list_latest: Callable[[], ManifestRecord | None],
     download: Callable[[ManifestRecord], None],
-    restart_request: RestartRequest | None = None,
+    request_relaunch: Callable[[RelaunchIntent], None] | None = None,
     settings: AppSettings | None = None,
     is_paused: Callable[[], bool] | None = None,
     stream_healthy: Callable[[], bool] | None = None,
@@ -84,7 +84,7 @@ def _controller(
         pause_gate=pause_gate or PauseGate(),
         list_latest=list_latest,
         download=download,
-        restart_request=restart_request or RestartRequest(),
+        request_relaunch=request_relaunch or (lambda _intent: None),
         is_paused=is_paused or (lambda: False),
         clock=driver.clock,
         wait=wait or driver.wait,
@@ -126,19 +126,19 @@ def _assert_gate_blocked(
     _ready(tracker)
     setup(tracker)
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     controller = _controller(
         driver,
         tracker,
         list_latest=_candidate,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         stream_healthy=stream_healthy,
     )
     thread = _run(controller, threading.Event())
     assert not thread.is_alive()
     assert downloaded == [_candidate()]
-    assert restart.event.is_set() is False
+    assert relaunches == []
 
 
 def test_auto_update_active_only_for_latest() -> None:
@@ -181,7 +181,7 @@ def test_quiet_window_delays_the_update_check() -> None:
     assert gate.try_quiet() is True
     check_times: list[float] = []
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     released = False
 
     def _list() -> ManifestRecord | None:
@@ -202,7 +202,7 @@ def test_quiet_window_delays_the_update_check() -> None:
         tracker,
         list_latest=_list,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         pause_gate=gate,
         wait=_wait,
     )
@@ -214,7 +214,7 @@ def test_quiet_window_delays_the_update_check() -> None:
     assert not thread.is_alive()
     assert check_times == [200.0]
     assert downloaded == [_candidate()]
-    assert restart.event.is_set() is True
+    assert relaunches == [RelaunchIntent(RelaunchKind.UPDATE, manifest=_candidate())]
 
 
 def test_newer_manifest_downloads_and_restarts_when_empty() -> None:
@@ -224,13 +224,13 @@ def test_newer_manifest_downloads_and_restarts_when_empty() -> None:
     _ready(tracker)
     _session(tracker, now=50)
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     controller = _controller(
         driver,
         tracker,
         list_latest=_candidate,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
     )
 
     # WHEN the controller checks and the gate is clear
@@ -239,7 +239,7 @@ def test_newer_manifest_downloads_and_restarts_when_empty() -> None:
     # THEN the candidate downloads and requests a restart
     assert not thread.is_alive()
     assert downloaded == [_candidate()]
-    assert restart.event.is_set()
+    assert relaunches == [RelaunchIntent(RelaunchKind.UPDATE, manifest=_candidate())]
 
 
 def test_players_delay_restart_and_warnings_repeat(
@@ -252,13 +252,13 @@ def test_players_delay_restart_and_warnings_repeat(
     _session(tracker, now=50)
     tracker.observe("Remote player added. Player handle: 0(0)", now=50)
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     controller = _controller(
         driver,
         tracker,
         list_latest=_candidate,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
     )
 
     # WHEN several scheduled checks run while the player remains
@@ -268,7 +268,7 @@ def test_players_delay_restart_and_warnings_repeat(
     # THEN the download happens once, warnings repeat, and no restart occurs
     assert not thread.is_alive()
     assert downloaded == [_candidate()]
-    assert restart.event.is_set() is False
+    assert relaunches == []
     assert sum("is available" in record.message for record in caplog.records) >= 3
 
 
@@ -279,13 +279,13 @@ def test_log_only_warns_without_download_or_restart(caplog: pytest.LogCaptureFix
     _ready(tracker)
     _session(tracker, now=50)
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     controller = _controller(
         driver,
         tracker,
         list_latest=_candidate,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         settings=_settings(auto_update_log_only=True),
     )
 
@@ -296,7 +296,7 @@ def test_log_only_warns_without_download_or_restart(caplog: pytest.LogCaptureFix
     # THEN warnings repeat without download or restart
     assert not thread.is_alive()
     assert downloaded == []
-    assert restart.event.is_set() is False
+    assert relaunches == []
     assert sum("is available" in record.message for record in caplog.records) >= 2
 
 
@@ -307,7 +307,7 @@ def test_download_failure_retries_at_the_next_check(caplog: pytest.LogCaptureFix
     _ready(tracker)
     _session(tracker, now=50)
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
 
     def _download(manifest: ManifestRecord) -> None:
         downloaded.append(manifest)
@@ -330,7 +330,7 @@ def test_download_failure_retries_at_the_next_check(caplog: pytest.LogCaptureFix
         tracker,
         list_latest=_candidate,
         download=_download,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         wait=_wait,
     )
 
@@ -341,7 +341,7 @@ def test_download_failure_retries_at_the_next_check(caplog: pytest.LogCaptureFix
     # THEN the next check retries and the restart eventually happens
     assert not thread.is_alive()
     assert downloaded == [_candidate(), _candidate()]
-    assert restart.event.is_set() is True
+    assert relaunches == [RelaunchIntent(RelaunchKind.UPDATE, manifest=_candidate())]
     assert "download of manifest 222 failed" in caplog.text
 
 
@@ -352,7 +352,7 @@ def test_check_failure_retries_at_the_next_check() -> None:
     _ready(tracker)
     _session(tracker, now=50)
     calls = 0
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
 
     def _list() -> ManifestRecord | None:
         nonlocal calls
@@ -377,7 +377,7 @@ def test_check_failure_retries_at_the_next_check() -> None:
         tracker,
         list_latest=_list,
         download=lambda _manifest: None,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         wait=_wait,
     )
 
@@ -387,7 +387,7 @@ def test_check_failure_retries_at_the_next_check() -> None:
     # THEN the next check retries and requests the restart
     assert not thread.is_alive()
     assert calls >= 2
-    assert restart.event.is_set() is True
+    assert relaunches == [RelaunchIntent(RelaunchKind.UPDATE, manifest=_candidate())]
 
 
 def test_deferred_download_waits_for_the_empty_gate() -> None:
@@ -409,13 +409,13 @@ def test_deferred_download_waits_for_the_empty_gate() -> None:
         return result
 
     download_times: list[float] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     controller = _controller(
         driver,
         tracker,
         list_latest=_candidate,
         download=lambda _manifest: download_times.append(driver.now),
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         settings=_settings(auto_update_download_only_when_empty=True),
         wait=_wait,
     )
@@ -427,7 +427,7 @@ def test_deferred_download_waits_for_the_empty_gate() -> None:
     assert not thread.is_alive()
     assert len(download_times) == 1
     assert download_times[0] >= 180
-    assert restart.event.is_set() is True
+    assert relaunches == [RelaunchIntent(RelaunchKind.UPDATE, manifest=_candidate())]
 
 
 def test_paused_tree_waives_the_session_block() -> None:
@@ -435,14 +435,14 @@ def test_paused_tree_waives_the_session_block() -> None:
     driver = _Driver(stop_at=150)
     tracker = _tracker()
     _ready(tracker)
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     downloaded: list[ManifestRecord] = []
     controller = _controller(
         driver,
         tracker,
         list_latest=_candidate,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         is_paused=lambda: True,
     )
 
@@ -452,7 +452,7 @@ def test_paused_tree_waives_the_session_block() -> None:
     # THEN the stale Session block does not block the restart
     assert not thread.is_alive()
     assert downloaded == [_candidate()]
-    assert restart.event.is_set() is True
+    assert relaunches == [RelaunchIntent(RelaunchKind.UPDATE, manifest=_candidate())]
 
 
 def test_paused_tree_remote_machine_blocks_the_restart() -> None:
@@ -462,13 +462,13 @@ def test_paused_tree_remote_machine_blocks_the_restart() -> None:
     _ready(tracker)
     _session_with_remote(tracker, now=50)
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     controller = _controller(
         driver,
         tracker,
         list_latest=_candidate,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         is_paused=lambda: True,
     )
 
@@ -478,7 +478,7 @@ def test_paused_tree_remote_machine_blocks_the_restart() -> None:
     # THEN the remote machine still blocks the restart
     assert not thread.is_alive()
     assert downloaded == [_candidate()]
-    assert restart.event.is_set() is False
+    assert relaunches == []
 
 
 def test_pending_join_blocks_the_restart() -> None:
@@ -513,13 +513,13 @@ def test_older_candidate_is_ignored(caplog: pytest.LogCaptureFixture) -> None:
     _ready(tracker)
     _session(tracker, now=50)
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     controller = _controller(
         driver,
         tracker,
         list_latest=lambda: _candidate(timestamp="05/28/2026 12:00:00"),
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
     )
 
     # WHEN the controller checks
@@ -529,7 +529,7 @@ def test_older_candidate_is_ignored(caplog: pytest.LogCaptureFixture) -> None:
     # THEN the older candidate is ignored
     assert not thread.is_alive()
     assert downloaded == []
-    assert restart.event.is_set() is False
+    assert relaunches == []
     assert "is available" not in caplog.text
 
 
@@ -541,14 +541,14 @@ def test_unknown_active_timestamp_warns_and_skips(
     tracker = _tracker()
     _ready(tracker)
     _session(tracker, now=50)
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     controller = _controller(
         driver,
         tracker,
         active=ManifestRecord("111", ""),
         list_latest=_candidate,
         download=lambda _manifest: None,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
     )
 
     # WHEN the controller checks
@@ -558,7 +558,7 @@ def test_unknown_active_timestamp_warns_and_skips(
     # THEN it warns and does not update
     assert not thread.is_alive()
     assert "cannot compare Manifest timestamps" in caplog.text
-    assert restart.event.is_set() is False
+    assert relaunches == []
 
 
 def test_newer_candidate_supersedes_the_pending_target(
@@ -574,7 +574,7 @@ def test_newer_candidate_supersedes_the_pending_target(
     newer = _candidate("444", "05/29/2026 15:00:00")
     calls = 0
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
 
     def _list() -> ManifestRecord | None:
         nonlocal calls
@@ -586,7 +586,7 @@ def test_newer_candidate_supersedes_the_pending_target(
         tracker,
         list_latest=_list,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
     )
 
     # WHEN the second check lists the newer candidate
@@ -596,7 +596,7 @@ def test_newer_candidate_supersedes_the_pending_target(
     # THEN both targets download and the warning moves to the newer ID
     assert not thread.is_alive()
     assert downloaded == [pending, newer]
-    assert restart.event.is_set() is False
+    assert relaunches == []
     assert "manifest 444 is available" in caplog.text
 
 
@@ -607,7 +607,7 @@ def test_players_join_during_a_deferred_download() -> None:
     _ready(tracker)
     _session(tracker, now=50)
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
 
     def _download(manifest: ManifestRecord) -> None:
         downloaded.append(manifest)
@@ -618,7 +618,7 @@ def test_players_join_during_a_deferred_download() -> None:
         tracker,
         list_latest=_candidate,
         download=_download,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
         settings=_settings(auto_update_download_only_when_empty=True),
     )
 
@@ -628,7 +628,7 @@ def test_players_join_during_a_deferred_download() -> None:
     # THEN the server keeps running and the restart waits
     assert not thread.is_alive()
     assert downloaded == [_candidate()]
-    assert restart.event.is_set() is False
+    assert relaunches == []
 
 
 def test_shutdown_during_a_download_does_not_restart() -> None:
@@ -638,7 +638,7 @@ def test_shutdown_during_a_download_does_not_restart() -> None:
     _ready(tracker)
     _session(tracker, now=50)
     stop = threading.Event()
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
     downloaded: list[ManifestRecord] = []
 
     def _download(manifest: ManifestRecord) -> None:
@@ -650,7 +650,7 @@ def test_shutdown_during_a_download_does_not_restart() -> None:
         tracker,
         list_latest=_candidate,
         download=_download,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
     )
 
     # WHEN the controller runs through the download
@@ -659,7 +659,7 @@ def test_shutdown_during_a_download_does_not_restart() -> None:
     # THEN it exits without requesting a restart
     assert not thread.is_alive()
     assert downloaded == [_candidate()]
-    assert restart.event.is_set() is False
+    assert relaunches == []
 
 
 def test_regressed_candidate_keeps_the_pending_target(
@@ -675,7 +675,7 @@ def test_regressed_candidate_keeps_the_pending_target(
     regressed = _candidate("333", "05/29/2026 13:00:00")
     calls = 0
     downloaded: list[ManifestRecord] = []
-    restart = RestartRequest()
+    relaunches: list[RelaunchIntent] = []
 
     def _list() -> ManifestRecord | None:
         nonlocal calls
@@ -687,7 +687,7 @@ def test_regressed_candidate_keeps_the_pending_target(
         tracker,
         list_latest=_list,
         download=downloaded.append,
-        restart_request=restart,
+        request_relaunch=relaunches.append,
     )
 
     # WHEN the second check lists the older candidate
@@ -697,5 +697,5 @@ def test_regressed_candidate_keeps_the_pending_target(
     # THEN the pending target remains and the warning names it
     assert not thread.is_alive()
     assert downloaded == [pending]
-    assert restart.event.is_set() is False
+    assert relaunches == []
     assert "manifest 222 is available" in caplog.text

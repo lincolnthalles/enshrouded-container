@@ -20,6 +20,7 @@ from enshctl.lifecycle.rollback import (
     restore_at_startup,
     restore_for_restart,
 )
+from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.lifecycle.wine import ensure_prefix
 from enshctl.paths import (
     BACKUP_BASE_DIR,
@@ -163,15 +164,10 @@ def _relaunch_prepared(
     settings: AppSettings,
     resolved: StartupSeams,
     prepared: PreparedServer,
-    *,
-    update_requested: bool,
-    recovery_requested: bool,
-    scheduled_requested: bool,
-    rollback_requested: bool,
-    target: ManifestRecord | None,
+    relaunch: RelaunchIntent,
 ) -> tuple[PreparedServer, bool] | None:
-    reuse_prepared = (recovery_requested or scheduled_requested) and not update_requested and not rollback_requested
-    if update_requested:
+    if relaunch.kind is RelaunchKind.UPDATE:
+        target = relaunch.manifest
         if target is None:
             logger.error("Auto Update: restart requested without a pending Manifest")
             return None
@@ -181,17 +177,20 @@ def _relaunch_prepared(
         except STARTUP_ERRORS:
             logger.exception("Update restart failed")
             return None
-    if reuse_prepared:
-        if scheduled_requested:
-            logger.info("Auto Restart: relaunching from the prepared Game tree")
-        else:
-            logger.info("Auto Pause: relaunching after recovery restart")
+    if relaunch.kind is RelaunchKind.RESTART:
+        logger.info("Auto Restart: relaunching from the prepared Game tree")
         return prepared, True
-    try:
-        return resolved.stage(settings), False
-    except STARTUP_ERRORS:
-        logger.exception("Auto rollback: relaunch staging failed")
-        return None
+    if relaunch.kind is RelaunchKind.RECOVERY:
+        logger.info("Auto Pause: relaunching after recovery restart")
+        return prepared, True
+    if relaunch.kind is RelaunchKind.ROLLBACK:
+        try:
+            return resolved.stage(settings), False
+        except STARTUP_ERRORS:
+            logger.exception("Auto rollback: relaunch staging failed")
+            return None
+    logger.error("Start: unsupported relaunch kind %s", relaunch.kind)
+    return None
 
 
 def run(
@@ -236,32 +235,19 @@ def run(
             shutdown_event=shutdown_event,
             save_directories=prepared.save_directories,
         )
-        exit_code = lifecycle.run()
-        update_requested = bool(lifecycle.restart_requested)
-        rollback_requested = bool(lifecycle.rollback_requested)
-        recovery_requested = bool(lifecycle.recovery_restart_requested)
-        scheduled_requested = bool(lifecycle.scheduled_restart_requested)
-        target = lifecycle.restart_manifest
-        if not update_requested and not rollback_requested and not recovery_requested and not scheduled_requested:
-            return exit_code
-        if exit_code != 0:
-            return exit_code
+        outcome = lifecycle.run()
+        intent = outcome.relaunch
+        if intent is None:
+            return outcome.exit_code
+        if outcome.exit_code != 0:
+            return outcome.exit_code
         if shutdown_event.is_set():
-            return exit_code
+            return outcome.exit_code
         if is_rollback_active(settings):
             resolved.scheduled_restore(settings, prepared.save_directories)
             if shutdown_event.is_set():
                 return 0
-        relaunch = _relaunch_prepared(
-            settings,
-            resolved,
-            prepared,
-            update_requested=update_requested,
-            recovery_requested=recovery_requested,
-            scheduled_requested=scheduled_requested,
-            rollback_requested=rollback_requested,
-            target=target,
-        )
+        relaunch = _relaunch_prepared(settings, resolved, prepared, intent)
         if relaunch is None:
             return 1
         prepared, reuse_prepared = relaunch

@@ -265,14 +265,24 @@ Generated config.
 ### Requirement: Cross-feature precedence
 
 An update restart accepted by the server lifecycle SHALL take precedence over a due scheduled
-restart. Auto Restart SHALL NOT run while auto rollback is active. A scheduled trigger that falls
-shortly after any relaunch SHALL still be honored; no minimum-uptime guard SHALL suppress it.
+restart. An accepted update restart SHALL also take precedence over a pending rollback request for
+the relaunch target, while the rollback restore SHALL still run before the relaunch when rollback
+is active (see `auto-rollback`). Auto Restart SHALL NOT run while auto rollback is active. A
+scheduled trigger that falls shortly after any relaunch SHALL still be honored; no minimum-uptime
+guard SHALL suppress it.
 
 #### Scenario: Update restart wins
 
 - **WHEN** Auto Update requests a restart and a scheduled restart is also due
 - **THEN** the update restart SHALL proceed
 - **AND** the scheduled restart SHALL NOT preempt it
+
+#### Scenario: Update restart wins the relaunch target over rollback
+
+- **WHEN** an update restart is accepted while a rollback request is also pending and rollback is
+  active
+- **THEN** the server SHALL relaunch into the pending Manifest
+- **AND** the rollback restore SHALL run before the relaunch
 
 #### Scenario: Rollback disables Auto Restart
 

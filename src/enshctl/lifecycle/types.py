@@ -1,11 +1,12 @@
 """Lifecycle value types and the server process contract."""
 
-import threading
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import IO, TYPE_CHECKING, Protocol
 
+from enshctl.backup_protocol import Trigger
+
 if TYPE_CHECKING:
-    from enshctl.backup_protocol import Trigger
     from enshctl.download.types import ManifestRecord
 
 
@@ -40,22 +41,60 @@ class ExitRequest:
     exit_code: int
 
 
-class RestartRequest:
-    """One update restart request carrying its pending Manifest."""
+class RelaunchKind(StrEnum):
+    """Why the lifecycle should relaunch the server in-process."""
 
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self._lock = threading.Lock()
-        self._manifest: ManifestRecord | None = None
+    UPDATE = "update"
+    ROLLBACK = "rollback"
+    RECOVERY = "recovery"
+    RESTART = "restart"
 
-    def request(self, manifest: ManifestRecord) -> None:
-        with self._lock:
-            self._manifest = manifest
-            self.event.set()
+    @property
+    def trigger(self) -> Trigger:
+        """The ordered-exit Backup trigger for this relaunch kind."""
+        return _RELAUNCH_TRIGGERS[self]
 
-    def consume(self) -> ManifestRecord | None:
-        with self._lock:
-            manifest = self._manifest
-            self._manifest = None
-            self.event.clear()
-        return manifest
+    @property
+    def may_accept_after_exit(self) -> bool:
+        """Whether this kind may be accepted after the server process has exited."""
+        return self in (RelaunchKind.UPDATE, RelaunchKind.ROLLBACK)
+
+
+_RELAUNCH_TRIGGERS = {
+    RelaunchKind.UPDATE: Trigger.UPDATE,
+    RelaunchKind.ROLLBACK: Trigger.ROLLBACK,
+    RelaunchKind.RECOVERY: Trigger.RECOVERY,
+    RelaunchKind.RESTART: Trigger.RESTART,
+}
+
+RELAUNCH_PRECEDENCE = (
+    RelaunchKind.UPDATE,
+    RelaunchKind.ROLLBACK,
+    RelaunchKind.RECOVERY,
+    RelaunchKind.RESTART,
+)
+
+
+@dataclass(frozen=True)
+class RelaunchIntent:
+    """One consumed relaunch request; only an update relaunch carries a Manifest."""
+
+    kind: RelaunchKind
+    manifest: ManifestRecord | None = None
+
+    def __post_init__(self) -> None:
+        """Reject an intent whose Manifest does not match its kind."""
+        if self.kind is RelaunchKind.UPDATE and self.manifest is None:
+            msg = "An update relaunch intent requires its pending Manifest"
+            raise ValueError(msg)
+        if self.kind is not RelaunchKind.UPDATE and self.manifest is not None:
+            msg = "Only an update relaunch intent carries a Manifest"
+            raise ValueError(msg)
+
+
+@dataclass(frozen=True)
+class LifecycleOutcome:
+    """The result of one lifecycle run: its exit code and accepted relaunch, if any."""
+
+    exit_code: int
+    relaunch: RelaunchIntent | None = None

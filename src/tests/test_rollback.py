@@ -21,12 +21,14 @@ from enshctl.lifecycle.rollback import (
     rollback_interval,
 )
 from enshctl.lifecycle.runtime import ServerLifecycle, exit_server
-from enshctl.lifecycle.types import ExitRequest
+from enshctl.lifecycle.types import ExitRequest, LifecycleOutcome, RelaunchIntent, RelaunchKind
 from enshctl.paths import SAVE_DIR
 from enshctl.restore_flow import RestoreIO, RestoreOutcome
 from enshctl.settings import AppSettings
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pytest
     from enshctl.disk_space import SpaceGuard
 
@@ -219,7 +221,7 @@ def test_controller_requests_one_restart(tmp_path: Path) -> None:
     backup_path = tmp_path / "backups" / "live" / filename
     backup_path.parent.mkdir(parents=True)
     backup_path.write_bytes(b"backup")
-    requested = threading.Event()
+    requested: list[RelaunchIntent] = []
     stop = threading.Event()
     times = iter([0.0, 10000.0, 10000.0, 10000.0])
 
@@ -227,7 +229,7 @@ def test_controller_requests_one_restart(tmp_path: Path) -> None:
         return next(times, 10000.0)
 
     controller = RollbackController(
-        settings, requested, clock=_clock, wait=lambda _event, _timeout: False, lock=_FakeLock()
+        settings, requested.append, clock=_clock, wait=lambda _event, _timeout: False, lock=_FakeLock()
     )
 
     # WHEN starting the public controller contract
@@ -235,7 +237,7 @@ def test_controller_requests_one_restart(tmp_path: Path) -> None:
     thread.join(timeout=2)
 
     # THEN one restart is requested and the loop exits
-    assert requested.is_set()
+    assert requested == [RelaunchIntent(RelaunchKind.ROLLBACK)]
     assert thread.is_alive() is False
 
 
@@ -243,7 +245,7 @@ def test_controller_skips_tick_without_matching_backup(tmp_path: Path) -> None:
     # GIVEN a scheduled tick with an unknown rollback file
     settings = _settings(rollback_enabled=True, rollback_file="missing.tar.zst", rollback_cron="*/60 * * * *")
     settings = replace(settings, backup_dir=str(tmp_path / "backups"))
-    requested = threading.Event()
+    requested: list[RelaunchIntent] = []
     stop = threading.Event()
     times = iter([0.0, 10000.0, 10000.0])
 
@@ -261,14 +263,14 @@ def test_controller_skips_tick_without_matching_backup(tmp_path: Path) -> None:
             return True
         return event.is_set()
 
-    controller = RollbackController(settings, requested, clock=_clock, wait=_wait, lock=_FakeLock())
+    controller = RollbackController(settings, requested.append, clock=_clock, wait=_wait, lock=_FakeLock())
 
     # WHEN starting the public controller contract
     thread = controller.start(stop)
     thread.join(timeout=2)
 
     # THEN no restart is requested and the server keeps running
-    assert requested.is_set() is False
+    assert requested == []
 
 
 def test_controller_skips_tick_when_lock_held(tmp_path: Path) -> None:
@@ -284,7 +286,7 @@ def test_controller_skips_tick_when_lock_held(tmp_path: Path) -> None:
     backup_path = tmp_path / "backups" / "live" / filename
     backup_path.parent.mkdir(parents=True)
     backup_path.write_bytes(b"backup")
-    requested = threading.Event()
+    requested: list[RelaunchIntent] = []
     stop = threading.Event()
     times = iter([0.0, 10000.0, 10000.0, 10000.0])
 
@@ -302,14 +304,14 @@ def test_controller_skips_tick_when_lock_held(tmp_path: Path) -> None:
             return True
         return event.is_set()
 
-    controller = RollbackController(settings, requested, clock=_clock, wait=_wait, lock=_FakeLock(fd=None))
+    controller = RollbackController(settings, requested.append, clock=_clock, wait=_wait, lock=_FakeLock(fd=None))
 
     # WHEN starting the public controller contract
     thread = controller.start(stop)
     thread.join(timeout=2)
 
     # THEN no restart is requested and the server keeps running
-    assert requested.is_set() is False
+    assert requested == []
 
 
 def test_restore_for_restart_waits_for_lock(tmp_path: Path) -> None:
@@ -413,7 +415,7 @@ def test_rollback_suppresses_shutdown_backup() -> None:
         def start_updater(self, *args: object, **kwargs: object) -> None:
             del args, kwargs
 
-        def start_rollback(self, _request: threading.Event, _stop: threading.Event) -> None:
+        def start_rollback(self, _request_relaunch: Callable[[RelaunchIntent], None], _stop: threading.Event) -> None:
             return None
 
         def cleanup_wine(self) -> None:
@@ -527,7 +529,9 @@ def test_rollback_skips_scheduler_and_starts_rollback() -> None:
         def start_updater(self, *args: object, **kwargs: object) -> None:
             del args, kwargs
 
-        def start_rollback(self, _request: threading.Event, _stop: threading.Event) -> threading.Thread | None:
+        def start_rollback(
+            self, _request_relaunch: Callable[[RelaunchIntent], None], _stop: threading.Event
+        ) -> threading.Thread | None:
             self.rollback_started = True
             return None
 
@@ -552,12 +556,16 @@ def test_rollback_skips_scheduler_and_starts_rollback() -> None:
 
     # WHEN the lifecycle runs to an immediate exit
     with patch("enshctl.lifecycle.runtime.signal.signal"):
-        code = ServerLifecycle(
-            settings,
-            process_control=_Control(),  # type: ignore[arg-type]
-            lifecycle_io=io,  # type: ignore[arg-type]
-            save_directories=SaveDirectories(SAVE_DIR),
-        ).run()
+        code = (
+            ServerLifecycle(
+                settings,
+                process_control=_Control(),  # type: ignore[arg-type]
+                lifecycle_io=io,  # type: ignore[arg-type]
+                save_directories=SaveDirectories(SAVE_DIR),
+            )
+            .run()
+            .exit_code
+        )
 
     # THEN the scheduler is suppressed while the rollback loop starts
     assert code == 0
@@ -599,18 +607,9 @@ def test_scheduled_rollback_relaunches_after_restore() -> None:
     settings = _settings(rollback_enabled=True, rollback_file="b.tar.zst", rollback_cron="*/30 * * * *")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     first = MagicMock()
-    first.run.return_value = 0
-    first.restart_requested = False
-    first.rollback_requested = True
-    first.recovery_restart_requested = False
-    first.scheduled_restart_requested = False
-    first.restart_manifest = None
+    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.ROLLBACK))
     second = MagicMock()
-    second.run.return_value = 0
-    second.restart_requested = False
-    second.rollback_requested = False
-    second.recovery_restart_requested = False
-    second.scheduled_restart_requested = False
+    second.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(
         side_effect=[
             MagicMock(active_manifest=active, save_directories=SaveDirectories(SAVE_DIR)),
@@ -649,18 +648,9 @@ def test_failed_scheduled_restore_still_relaunches() -> None:
     settings = _settings(rollback_enabled=True, rollback_file="b.tar.zst", rollback_cron="*/30 * * * *")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     first = MagicMock()
-    first.run.return_value = 0
-    first.restart_requested = False
-    first.rollback_requested = True
-    first.recovery_restart_requested = False
-    first.scheduled_restart_requested = False
-    first.restart_manifest = None
+    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.ROLLBACK))
     second = MagicMock()
-    second.run.return_value = 0
-    second.restart_requested = False
-    second.rollback_requested = False
-    second.recovery_restart_requested = False
-    second.scheduled_restart_requested = False
+    second.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(
         side_effect=[
             MagicMock(active_manifest=active, save_directories=SaveDirectories(SAVE_DIR)),
@@ -715,18 +705,9 @@ def test_combined_update_and_rollback_relaunch_once() -> None:
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     target = ManifestRecord("222", "05/29/2026 13:00:00")
     first = MagicMock()
-    first.run.return_value = 0
-    first.restart_requested = True
-    first.rollback_requested = True
-    first.recovery_restart_requested = False
-    first.scheduled_restart_requested = False
-    first.restart_manifest = target
+    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
     second = MagicMock()
-    second.run.return_value = 0
-    second.restart_requested = False
-    second.rollback_requested = False
-    second.recovery_restart_requested = False
-    second.scheduled_restart_requested = False
+    second.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(
         side_effect=[
             MagicMock(active_manifest=active, save_directories=SaveDirectories(SAVE_DIR)),
@@ -829,7 +810,7 @@ def test_rollback_stop_failure_exits_without_relaunch() -> None:
         def start_updater(self, *args: object, **kwargs: object) -> None:
             del args, kwargs
 
-        def start_rollback(self, _request: threading.Event, _stop: threading.Event) -> None:
+        def start_rollback(self, _request_relaunch: Callable[[RelaunchIntent], None], _stop: threading.Event) -> None:
             return None
 
         def cleanup_wine(self) -> None:
