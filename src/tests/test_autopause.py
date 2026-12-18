@@ -11,8 +11,8 @@ from enshctl.config import QueryEndpoint
 from enshctl.lifecycle.autopause import AutoPauseController
 from enshctl.lifecycle.control import AutoPauseStatus, ControlFiles
 from enshctl.lifecycle.pause_gate import PauseGate
+from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
 from enshctl.lifecycle.saves import SaveSignature
-from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.lifecycle.wake import WakeEvent
 from enshctl.presence import MAX_SESSION_MACHINES, PresenceGate, PresenceTracker
 from enshctl.settings import AppSettings, WakeDenyList

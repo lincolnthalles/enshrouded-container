@@ -9,8 +9,8 @@ from time import monotonic
 from typing import TYPE_CHECKING, Protocol
 
 from enshctl.lifecycle.control import AutoPauseStatus, ControlFiles
+from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
 from enshctl.lifecycle.saves import SaveSignature, newest_save_signature
-from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.presence import PresenceGate, PresenceIntent, PresenceWarning, VetoCategory
 
 if TYPE_CHECKING:

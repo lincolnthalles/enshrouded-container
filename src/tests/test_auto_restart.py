@@ -9,7 +9,7 @@ from enshctl.lifecycle.auto_restart import (
     AutoRestartController,
     start_auto_restart,
 )
-from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
+from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
 from enshctl.scheduling import parse_schedule
 from enshctl.settings import AppSettings
 

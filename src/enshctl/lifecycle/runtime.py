@@ -17,15 +17,7 @@ from enshctl.lifecycle.io import LifecycleIO, ProcessControl, SystemLifecycleIO,
 from enshctl.lifecycle.pause_gate import PauseGate
 from enshctl.lifecycle.players import PlayerReporter
 from enshctl.lifecycle.rollback import is_rollback_active
-from enshctl.lifecycle.types import (
-    RELAUNCH_PRECEDENCE,
-    ExitRequest,
-    LifecycleOutcome,
-    PauseControl,
-    RelaunchIntent,
-    RelaunchKind,
-    ServerProcess,
-)
+from enshctl.lifecycle.types import ExitRequest, LifecycleOutcome, PauseControl, ServerProcess
 from enshctl.lifecycle.wake import build_wake_source
 from enshctl.paths import AUTOPAUSE_DIR
 from enshctl.presence import PresenceGate, PresenceIntent, PresenceTracker
@@ -35,6 +27,7 @@ if TYPE_CHECKING:
 
     from enshctl.config import SaveDirectories
     from enshctl.download.types import ManifestRecord
+    from enshctl.lifecycle.relaunch import RelaunchCoordinator, RelaunchIntent
     from enshctl.lifecycle.wake import WakeSource
     from enshctl.settings import AppSettings
 
@@ -152,6 +145,7 @@ class ServerLifecycle:
         self,
         settings: AppSettings,
         *,
+        relaunch: RelaunchCoordinator,
         save_directories: SaveDirectories,
         process_control: ProcessControl | None = None,
         lifecycle_io: LifecycleIO | None = None,
@@ -162,6 +156,7 @@ class ServerLifecycle:
     ) -> None:
         self._settings = settings
         self._save_directories = save_directories
+        self._relaunch = relaunch
         self._process_control: ProcessControl = process_control or SystemProcessControl(settings)
         self._lifecycle_io: LifecycleIO = lifecycle_io or SystemLifecycleIO(
             settings=settings,
@@ -177,8 +172,6 @@ class ServerLifecycle:
         self._request: ExitRequest | None = None
         self._stop_event = threading.Event()
         self._shutdown_event = shutdown_event if shutdown_event is not None else threading.Event()
-        self._pending_relaunches: list[RelaunchIntent] = []
-        self._relaunch_lock = threading.Lock()
         self._relaunch_intent: RelaunchIntent | None = None
         self._outcome: LifecycleOutcome | None = None
         self._pause_gate = PauseGate()
@@ -203,11 +196,6 @@ class ServerLifecycle:
     def _record_shutdown(self, trigger: Trigger) -> None:
         if self._request is None:
             self._request = ExitRequest(trigger, 0)
-
-    def request_relaunch(self, intent: RelaunchIntent) -> None:
-        """Queue one relaunch request from a background producer thread."""
-        with self._relaunch_lock:
-            self._pending_relaunches.append(intent)
 
     def run(self) -> LifecycleOutcome:
         """Launch, supervise, and exit the server; return the exit code and accepted relaunch."""
@@ -245,17 +233,17 @@ class ServerLifecycle:
                     presence_gate,
                     active_manifest=self._active_manifest,
                     stop_event=self._stop_event,
-                    request_relaunch=self.request_relaunch,
+                    request_relaunch=self._relaunch.request,
                     is_paused=self._control_files.is_paused,
                     pause_gate=self._pause_gate,
                 )
-            self._lifecycle_io.start_rollback(self.request_relaunch, self._stop_event)
+            self._lifecycle_io.start_rollback(self._relaunch.request, self._stop_event)
             if self._settings.auto_restart_enabled:
                 start_auto_restart(
                     self._settings,
                     stop_event=self._stop_event,
                     players_present=lambda: not presence_gate.evaluate(PresenceIntent.RESTART).is_allowed,
-                    request_relaunch=self.request_relaunch,
+                    request_relaunch=self._relaunch.request,
                     rollback_active=is_rollback_active(self._settings),
                 )
             if self._settings.log_tail:
@@ -310,7 +298,7 @@ class ServerLifecycle:
             wake_source=wake_source,
             pause_gate=self._pause_gate,
             stream_healthy=stream_thread.is_alive,
-            request_relaunch=self.request_relaunch,
+            request_relaunch=self._relaunch.request,
         )
 
     def _install_signal_handlers(self) -> None:
@@ -338,27 +326,14 @@ class ServerLifecycle:
             self._shutdown_event.wait(timeout=0.5)
 
     def _take_relaunch(self, process_handle: ServerProcess) -> RelaunchIntent | None:
-        with self._relaunch_lock:
-            pending = self._pending_relaunches
-            self._pending_relaunches = []
-        if not pending:
-            return None
-        latest: dict[RelaunchKind, RelaunchIntent] = {}
-        for intent in pending:
-            latest[intent.kind] = intent
         if self._request is not None:
             return None
-        alive = process_handle.poll() is None
-        for kind in RELAUNCH_PRECEDENCE:
-            intent = latest.get(kind)
-            if intent is None:
-                continue
-            if not alive and not kind.may_accept_after_exit:
-                continue
-            self._relaunch_intent = intent
-            self._request = ExitRequest(kind.trigger, 0)
-            return intent
-        return None
+        intent = self._relaunch.take(process_alive=process_handle.poll() is None)
+        if intent is None or self._request is not None:
+            return None
+        self._relaunch_intent = intent
+        self._request = ExitRequest(intent.kind.trigger, 0)
+        return intent
 
     def _finish(self, process_handle: ServerProcess | None) -> LifecycleOutcome:
         if self._finished:
@@ -382,7 +357,7 @@ class ServerLifecycle:
         if self._reporter_thread is not None:
             self._reporter_thread.join(timeout=5)
         relaunch = self._relaunch_intent
-        if relaunch is not None and (self._exit_code != 0 or request.trigger is not relaunch.kind.trigger):
+        if relaunch is not None and not relaunch.accepts_exit(exit_code=self._exit_code, trigger=request.trigger):
             relaunch = None
         self._outcome = LifecycleOutcome(exit_code=self._exit_code, relaunch=relaunch)
         return self._outcome

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Protocol
 from enshctl.backup.catalog import select
 from enshctl.backup.locking import BackupLock, SystemBackupLock, backup_lock_path
 from enshctl.files import chown_tree
-from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
+from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
 from enshctl.restore_flow import RestoreIO, RestoreOutcome, restore_transaction
 from enshctl.scheduling import format_next_run, parse_cron
 

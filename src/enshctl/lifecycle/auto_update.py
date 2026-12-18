@@ -5,7 +5,7 @@ import threading
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
+from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
 from enshctl.manifests import is_latest_tracking, manifest_sort_key
 from enshctl.presence import PresenceGate, PresenceIntent
 from enshctl.scheduling import parse_cron

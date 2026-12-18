@@ -154,6 +154,12 @@ _Avoid_: Install
 Ordered startup, supervision, and shutdown of the game server process.
 _Avoid_: Server run, Server loop
 
+**Relaunch**:
+In-process restart of the server process requested by Auto Update, Auto Rollback, Auto Pause
+recovery, or Auto Restart, carrying its Relaunch kind and, for Auto Update only, the pending
+Manifest.
+_Avoid_: Reboot, Container restart, Restart request
+
 **PID file**:
 File recording the PID of the launched server process; its presence is the restore guard.
 _Avoid_: Lock file, Marker

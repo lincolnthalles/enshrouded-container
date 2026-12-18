@@ -9,7 +9,7 @@ from unittest.mock import patch
 from enshctl.download.types import ManifestRecord
 from enshctl.lifecycle.auto_update import AutoUpdateController, is_auto_update_active
 from enshctl.lifecycle.pause_gate import PauseGate
-from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
+from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
 from enshctl.presence import PresenceGate, PresenceTracker
 from enshctl.settings import AppSettings
 
