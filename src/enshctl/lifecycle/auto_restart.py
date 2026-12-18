@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
+from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
 from enshctl.scheduling import Schedule, format_next_run, parse_schedule
 
 if TYPE_CHECKING:

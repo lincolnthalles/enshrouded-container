@@ -20,8 +20,9 @@ if TYPE_CHECKING:
     from enshctl.config import SaveDirectories
     from enshctl.download.types import ManifestRecord
     from enshctl.lifecycle.pause_gate import PauseGate
+    from enshctl.lifecycle.relaunch import RelaunchIntent
     from enshctl.lifecycle.server import WineTree
-    from enshctl.lifecycle.types import RelaunchIntent, ServerProcess
+    from enshctl.lifecycle.types import ServerProcess
     from enshctl.presence import PresenceGate
     from enshctl.settings import AppSettings
 

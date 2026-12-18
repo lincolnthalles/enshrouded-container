@@ -14,13 +14,20 @@ from enshctl.commands.parser import CommandParser
 from enshctl.files import chown_tree
 from enshctl.lifecycle import ServerLifecycle
 from enshctl.lifecycle.auto_update import is_auto_update_active
+from enshctl.lifecycle.relaunch import (
+    ActivateManifest,
+    BuildLifecycle,
+    RelaunchCoordinator,
+    RelaunchDependencies,
+    ScheduledRestore,
+    StageCallable,
+)
 from enshctl.lifecycle.rollback import (
     describe_startup,
     is_rollback_active,
     restore_at_startup,
     restore_for_restart,
 )
-from enshctl.lifecycle.types import RelaunchIntent, RelaunchKind
 from enshctl.lifecycle.wine import ensure_prefix
 from enshctl.paths import (
     BACKUP_BASE_DIR,
@@ -40,51 +47,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from enshctl.config import SaveDirectories
-    from enshctl.download.types import ManifestRecord
 
 logger = logging.getLogger(__name__)
-
-
-class StageCallable(Protocol):
-    """Callable that stages one Manifest selection."""
-
-    def __call__(
-        self,
-        settings: AppSettings,
-        *,
-        target: ManifestRecord | None = None,
-    ) -> PreparedServer: ...
-
-
-class BuildLifecycle(Protocol):
-    """Callable that constructs one Server lifecycle."""
-
-    def __call__(
-        self,
-        settings: AppSettings,
-        *,
-        active_manifest: ManifestRecord,
-        shutdown_event: threading.Event,
-        save_directories: SaveDirectories,
-    ) -> ServerLifecycle: ...
 
 
 class CleanupPrune(Protocol):
     """Callable that removes interrupted Manifest deletion data."""
 
     def __call__(self) -> None: ...
-
-
-class ActivateManifest(Protocol):
-    """Callable that records the Active Manifest and starts Manifest pruning."""
-
-    def __call__(
-        self,
-        settings: AppSettings,
-        active_id: str,
-        *,
-        stop_event: threading.Event,
-    ) -> threading.Thread | None: ...
 
 
 @dataclass(frozen=True)
@@ -96,7 +66,7 @@ class StartupSeams:
     activate_manifest: ActivateManifest = manifest_retention.retain_after_start
     build_lifecycle: BuildLifecycle = ServerLifecycle
     startup_restore: Callable[[AppSettings, SaveDirectories], RestoreOutcome | None] = restore_at_startup
-    scheduled_restore: Callable[[AppSettings, SaveDirectories], RestoreOutcome | None] = restore_for_restart
+    scheduled_restore: ScheduledRestore = restore_for_restart
 
 
 def _setup_directories(settings: AppSettings) -> None:
@@ -160,39 +130,6 @@ def _apply_startup_rollback(
     return None
 
 
-def _relaunch_prepared(
-    settings: AppSettings,
-    resolved: StartupSeams,
-    prepared: PreparedServer,
-    relaunch: RelaunchIntent,
-) -> tuple[PreparedServer, bool] | None:
-    if relaunch.kind is RelaunchKind.UPDATE:
-        target = relaunch.manifest
-        if target is None:
-            logger.error("Auto Update: restart requested without a pending Manifest")
-            return None
-        logger.info("Auto Update: relaunching with manifest %s", target.manifest_id)
-        try:
-            return resolved.stage(settings, target=target), False
-        except STARTUP_ERRORS:
-            logger.exception("Update restart failed")
-            return None
-    if relaunch.kind is RelaunchKind.RESTART:
-        logger.info("Auto Restart: relaunching from the prepared Game tree")
-        return prepared, True
-    if relaunch.kind is RelaunchKind.RECOVERY:
-        logger.info("Auto Pause: relaunching after recovery restart")
-        return prepared, True
-    if relaunch.kind is RelaunchKind.ROLLBACK:
-        try:
-            return resolved.stage(settings), False
-        except STARTUP_ERRORS:
-            logger.exception("Auto rollback: relaunch staging failed")
-            return None
-    logger.error("Start: unsupported relaunch kind %s", relaunch.kind)
-    return None
-
-
 def run(
     settings: AppSettings | None = None,
     argv: Sequence[str] = (),
@@ -228,34 +165,13 @@ def run(
     if (rollback_abort := _apply_startup_rollback(settings, prepared, resolved)) is not None:
         return rollback_abort
 
-    while True:
-        lifecycle = resolved.build_lifecycle(
-            settings,
-            active_manifest=prepared.active_manifest,
-            shutdown_event=shutdown_event,
-            save_directories=prepared.save_directories,
-        )
-        outcome = lifecycle.run()
-        intent = outcome.relaunch
-        if intent is None:
-            return outcome.exit_code
-        if outcome.exit_code != 0:
-            return outcome.exit_code
-        if shutdown_event.is_set():
-            return outcome.exit_code
-        if is_rollback_active(settings):
-            resolved.scheduled_restore(settings, prepared.save_directories)
-            if shutdown_event.is_set():
-                return 0
-        relaunch = _relaunch_prepared(settings, resolved, prepared, intent)
-        if relaunch is None:
-            return 1
-        prepared, reuse_prepared = relaunch
-        if shutdown_event.is_set():
-            return 0
-        if not reuse_prepared:
-            _ = resolved.activate_manifest(
-                settings,
-                prepared.active_manifest.manifest_id,
-                stop_event=shutdown_event,
-            )
+    relaunch = RelaunchCoordinator(
+        settings,
+        RelaunchDependencies(
+            stage=resolved.stage,
+            activate_manifest=resolved.activate_manifest,
+            scheduled_restore=resolved.scheduled_restore,
+            build_lifecycle=resolved.build_lifecycle,
+        ),
+    )
+    return relaunch.run(prepared, shutdown_event=shutdown_event)

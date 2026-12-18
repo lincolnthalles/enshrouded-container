@@ -10,6 +10,12 @@ from enshctl.backup_protocol import Trigger
 from enshctl.commands import start as start_cmd
 from enshctl.config import SaveDirectories
 from enshctl.download.types import ManifestRecord
+from enshctl.lifecycle.relaunch import (
+    RelaunchCoordinator,
+    RelaunchDependencies,
+    RelaunchIntent,
+    RelaunchKind,
+)
 from enshctl.lifecycle.rollback import (
     RollbackController,
     describe_startup,
@@ -21,7 +27,7 @@ from enshctl.lifecycle.rollback import (
     rollback_interval,
 )
 from enshctl.lifecycle.runtime import ServerLifecycle, exit_server
-from enshctl.lifecycle.types import ExitRequest, LifecycleOutcome, RelaunchIntent, RelaunchKind
+from enshctl.lifecycle.types import ExitRequest, LifecycleOutcome
 from enshctl.paths import SAVE_DIR
 from enshctl.restore_flow import RestoreIO, RestoreOutcome
 from enshctl.settings import AppSettings
@@ -562,6 +568,15 @@ def test_rollback_skips_scheduler_and_starts_rollback() -> None:
                 process_control=_Control(),  # type: ignore[arg-type]
                 lifecycle_io=io,  # type: ignore[arg-type]
                 save_directories=SaveDirectories(SAVE_DIR),
+                relaunch=RelaunchCoordinator(
+                    settings,
+                    RelaunchDependencies(
+                        stage=MagicMock(),
+                        activate_manifest=MagicMock(),
+                        scheduled_restore=MagicMock(),
+                        build_lifecycle=MagicMock(),
+                    ),
+                ),
             )
             .run()
             .exit_code

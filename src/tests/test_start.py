@@ -8,7 +8,8 @@ from unittest.mock import MagicMock, patch
 from enshctl.commands import start as start_cmd
 from enshctl.config import SaveDirectories
 from enshctl.download.types import InstallError, ManifestRecord
-from enshctl.lifecycle.types import LifecycleOutcome, RelaunchIntent, RelaunchKind
+from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
+from enshctl.lifecycle.types import LifecycleOutcome
 from enshctl.paths import GAME_TREE_DIR, SAVE_DIR
 from enshctl.settings import AppSettings
 from enshctl.staging import PreparedServer
@@ -317,8 +318,9 @@ def test_start_aborts_recovery_relaunch_after_shutdown() -> None:
         active_manifest: ManifestRecord,
         shutdown_event: threading.Event,
         save_directories: object,
+        relaunch: object,
     ) -> MagicMock:
-        del active_manifest, save_directories
+        del active_manifest, save_directories, relaunch
         shutdown_event.set()
         return lifecycle
 
