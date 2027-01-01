@@ -35,7 +35,7 @@ jobs:
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
 
@@ -51,7 +51,7 @@ jobs:
       - name: Log in to GHCR
         # Allow-list only: never authenticate from any non-tag event.
         if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@783ae9cac559640a24c9212dfa6cd9e998252f9a # v4.2.0
+        uses: docker/login-action@be95718e9f639f05753fc571b0211d34cd48e08b # v4.2.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -60,14 +60,14 @@ jobs:
       - name: Log in to Docker Hub
         # Allow-list only: never authenticate from any non-tag event.
         if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@783ae9cac559640a24c9212dfa6cd9e998252f9a # v4.2.0
+        uses: docker/login-action@be95718e9f639f05753fc571b0211d34cd48e08b # v4.2.0
         with:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.DOCKER_TOKEN }}
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@1ec73021df0717d8bef7700a897c064453280439 # v6.1.0
+        uses: docker/metadata-action@01ed1929589cb9e989fddceac0e29eb4f95e62e5 # v6.1.0
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
