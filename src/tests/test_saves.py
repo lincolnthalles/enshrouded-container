@@ -41,4 +41,7 @@ def test_newest_save_signature_ignores_nested_and_other_files(tmp_path: Path) ->
 
 
 def test_newest_save_signature_returns_none_for_missing_directory(tmp_path: Path) -> None:
+    # GIVEN a save directory that does not exist yet, as at first boot
+    # WHEN the newest signature is read
+    # THEN no save is reported instead of raising
     assert newest_save_signature(tmp_path / "missing") is None

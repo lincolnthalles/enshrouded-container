@@ -22,15 +22,23 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_priority_state = {"warned": False}
-
 
 def lower_priority() -> None:
     """Lower CPU and IO priority, warning once per run if unavailable."""
+    warned = False
+
+    def warn_once(message: str) -> None:
+        nonlocal warned
+        if warned:
+            logger.debug(message)
+            return
+        logger.warning(message)
+        warned = True
+
     try:
         nice(19)
     except OSError:
-        _warn_priority_once("SYS_NICE cap unavailable, backup runs at default CPU priority")
+        warn_once("SYS_NICE cap unavailable, backup runs at default CPU priority")
 
     try:
         subprocess.run(
@@ -39,15 +47,7 @@ def lower_priority() -> None:
             check=True,
         )
     except OSError, subprocess.CalledProcessError:
-        _warn_priority_once("ionice unavailable, backup runs at default IO priority")
-
-
-def _warn_priority_once(message: str) -> None:
-    if _priority_state["warned"]:
-        logger.debug(message)
-        return
-    logger.warning(message)
-    _priority_state["warned"] = True
+        warn_once("ionice unavailable, backup runs at default IO priority")
 
 
 class BackupCreator(Protocol):

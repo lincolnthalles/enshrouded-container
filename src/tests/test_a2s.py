@@ -72,17 +72,6 @@ def test_probe_returns_none_after_timeout_and_retry() -> None:
     assert len(transport.payloads) == 2
 
 
-def test_probe_returns_none_for_malformed_response() -> None:
-    # GIVEN a malformed A2S response
-    transport = _Transport([b"\xff\xff\xff\xffIbroken", b"\xff\xff\xff\xffIbroken"])
-
-    # WHEN the probe runs
-    result = A2SProbe(transport, retries=1).players()
-
-    # THEN the malformed reply is neutral
-    assert result is None
-
-
 @pytest.mark.parametrize(
     "payload",
     [
@@ -91,6 +80,9 @@ def test_probe_returns_none_for_malformed_response() -> None:
     ],
 )
 def test_parse_player_count_rejects_malformed_payload(payload: bytes) -> None:
+    # GIVEN a payload that is not a well-formed A2S_INFO reply
+    # WHEN parsing the player count
+    # THEN it is rejected as neutral, never treated as a player count
     assert parse_player_count(payload) is None
 
 

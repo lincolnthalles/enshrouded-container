@@ -277,10 +277,11 @@ def test_settings_are_frozen() -> None:
     # GIVEN loaded settings
     settings = load_settings({})
     field_name = "puid"
+
     # WHEN attempting to modify an attribute
+    # THEN the modification fails and the value is unchanged
     with pytest.raises(FrozenInstanceError):
         setattr(settings, field_name, 1)
-    # THEN the object remains frozen
     assert settings.puid == 1000
 
 

@@ -258,9 +258,11 @@ class TestDownloadVersionCredentials:
         # THEN the default depot is downloaded with the pinned Manifest
         assert download.download_depots.call_args.args[3] == [(DEPOT_ID, "999")]
 
+    @pytest.mark.parametrize("version", ["999", "latest"])
     def test_no_support_with_material_fails_with_mod_fork_guidance(
         self,
         tmp_path: Path,
+        version: str,
     ) -> None:
         # GIVEN depot.keys and a Manifest file but no DepotDownloader support and no Steam username
         manifests_dir = _manifests_dir(tmp_path, with_keys=True, with_manifest=True)
@@ -268,40 +270,17 @@ class TestDownloadVersionCredentials:
         download = _download()
         download.supports_manifestfile.return_value = False
 
-        # WHEN downloading without Steam credentials
+        # WHEN downloading under a pinned or latest Version spec
         with pytest.raises(InstallError, match="Mod fork"):
             download_version(
                 "999",
-                _settings(version="999", steam_username=None, steam_password=None, min_free_space=0),
+                _settings(version=version, steam_username=None, steam_password=None, min_free_space=0),
                 manifests_dir=manifests_dir,
                 host=cast("HostIO", host),
                 source=cast("DownloadIO", download),
             )
 
-        # THEN the install fails before any depot download
-        download.download_depots.assert_not_called()
-
-    def test_no_support_with_material_fails_for_latest_version(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        # GIVEN depot.keys and a Manifest file but no DepotDownloader support and no Steam username
-        manifests_dir = _manifests_dir(tmp_path, with_keys=True, with_manifest=True)
-        host = _host()
-        download = _download()
-        download.supports_manifestfile.return_value = False
-
-        # WHEN downloading with the Version spec set to latest
-        with pytest.raises(InstallError, match="Mod fork"):
-            download_version(
-                "999",
-                _settings(version="latest", steam_username=None, steam_password=None, min_free_space=0),
-                manifests_dir=manifests_dir,
-                host=cast("HostIO", host),
-                source=cast("DownloadIO", download),
-            )
-
-        # THEN the install still fails instead of falling through to anonymous download
+        # THEN the install fails before any depot download, never falling through to anonymous
         download.download_depots.assert_not_called()
 
     def test_manifest_without_keys_and_no_username_fails(
@@ -451,8 +430,10 @@ class TestDownloadVersionCredentials:
                 source=cast("DownloadIO", download),
             )
 
-        # THEN the missing result is carried and logged
+        # THEN the missing result is carried to QR login and logged, not swallowed
         assert any("did not produce" in record.message for record in caplog.records)
+        assert any("Proceeding with QR login" in record.message for record in caplog.records)
+        assert _capture_config(download) == DownloadConfig(use_qr=True, print_qr_message=True)
 
     def test_present_manifest_skips_hub_fetch(
         self,

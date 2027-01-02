@@ -8,6 +8,7 @@ this interface instead of re-implementing directory scans.
 import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePath
@@ -65,8 +66,8 @@ class BackupName:
         return cls(timestamp=timestamp, category=category, fmt=fmt)
 
     @classmethod
-    def now(cls, category: Category, fmt: BackupFormat) -> BackupName:
-        return cls(timestamp=_local_now(), category=category, fmt=fmt)
+    def now(cls, category: Category, fmt: BackupFormat, *, clock: Callable[[], datetime] | None = None) -> BackupName:
+        return cls(timestamp=_local_now() if clock is None else clock(), category=category, fmt=fmt)
 
 
 @dataclass(frozen=True)

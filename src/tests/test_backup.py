@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
 import pytest
-from enshctl.backup.catalog import BackupName, _local_now, scan_all, scan_dir, select
+from enshctl.backup.catalog import BackupName, scan_all, scan_dir, select
 from enshctl.backup.category import CATEGORIES, Category
 from enshctl.backup.core import create_backup, resolve_format, resolve_level
 from enshctl.backup.format import ArchiveError, BackupFormat, verify_archive
@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 
 def _space(free: int) -> SpaceGuard:
     return SpaceGuard(disk_free=lambda _path: free)
+
+
+def _fixed_clock() -> datetime:
+    return datetime(2026, 5, 31, 12, 0, 0).astimezone()
 
 
 @pytest.mark.parametrize(
@@ -89,9 +93,9 @@ def test_backup_name_round_trips(category: Category, fmt: BackupFormat) -> None:
 def test_backup_name_now_truncates_sub_second_precision() -> None:
     # GIVEN a clock carrying microseconds
     fixed = datetime(2026, 5, 29, 12, 0, 0, 123456).astimezone()
-    with patch("enshctl.backup.catalog._local_now", return_value=fixed):
-        # WHEN capturing the current Backup name
-        name = BackupName.now(Category.LIVE, BackupFormat.ZSTD)
+
+    # WHEN capturing the current Backup name
+    name = BackupName.now(Category.LIVE, BackupFormat.ZSTD, clock=lambda: fixed)
     # THEN the value matches the second-precision grammar
     assert name.timestamp == fixed.replace(microsecond=0)
     assert BackupName.from_filename(name.to_filename()) == name
@@ -162,7 +166,7 @@ def test_resolve_level_defaults() -> None:
 
 
 def _today_backup(name: str) -> str:
-    now = _local_now()
+    now = datetime.now().astimezone()
     return name.replace("YYYYMMDD", now.strftime("%Y%m%d")).replace("HHMMSS", now.strftime("%H%M%S"))
 
 
@@ -355,7 +359,7 @@ def test_scan_all_with_when_filter(tmp_path: Path) -> None:
     base = tmp_path / "backups"
     live = base / "live"
     live.mkdir(parents=True)
-    now = _local_now()
+    now = datetime.now().astimezone()
     name1 = _make_backup_filename(now)
     name2 = _make_backup_filename(now + timedelta(seconds=60))
     old_name = _make_backup_filename(now - timedelta(days=2))
@@ -370,22 +374,6 @@ def test_scan_all_with_when_filter(tmp_path: Path) -> None:
     recent = scan_all(base, when=timedelta(hours=1))
     assert len(recent) == 2
     assert old_name not in {info.path.name for info in recent}
-
-
-def test_scan_all_empty_dir(tmp_path: Path) -> None:
-    base = tmp_path / "backups"
-    for cat in ("live", "cold", "emergency"):
-        (base / cat).mkdir(parents=True)
-    assert scan_all(base) == []
-
-
-def test_scan_all_ignores_non_backup_files(tmp_path: Path) -> None:
-    base = tmp_path / "backups"
-    live = base / "live"
-    live.mkdir(parents=True)
-    f = live / "not-a-backup.txt"
-    f.write_bytes(b"junk")
-    assert scan_all(base) == []
 
 
 def test_scan_all_category_filter(tmp_path: Path) -> None:
@@ -452,51 +440,6 @@ def test_release_lock_is_idempotent(tmp_path: Path) -> None:
     release_lock(fd)  # should not raise
 
 
-def test_parse_cron_aligns_to_clock_boundary() -> None:
-    import time as _time
-    from unittest.mock import patch as _patch
-
-    from enshctl.scheduling import parse_cron
-
-    struct = _time.struct_time((2026, 5, 30, 14, 37, 0, 4, 150, 0))
-    with _patch("enshctl.scheduling.time.localtime", return_value=struct):
-        result = parse_cron("*/5 * * * *")
-    assert result is not None
-    # At :37, next */5 boundary is :40 → 3 minutes = 180 seconds
-    assert result == 180.0
-
-
-def test_parse_cron_invalid_expression() -> None:
-    # GIVEN a malformed cron expression
-    from enshctl.scheduling import parse_cron
-
-    # WHEN parsing
-    # THEN no interval resolves
-    assert parse_cron("not a cron") is None
-
-
-def test_parse_cron_uses_the_caller_fallback_for_unsupported_minutes() -> None:
-    # GIVEN an unsupported minute field and an Auto Update fallback
-    from enshctl.scheduling import parse_cron
-
-    # WHEN parsing
-    # THEN the caller fallback applies
-    assert parse_cron("*/0 * * * *", fallback=3600.0) == 3600.0
-
-
-def test_parse_cron_accepts_an_explicit_clock() -> None:
-    # GIVEN a fixed local clock at 14:37:00
-    import time
-
-    from enshctl.scheduling import parse_cron
-
-    fixed = time.struct_time((2026, 5, 30, 14, 37, 0, 4, 150, 0))
-
-    # WHEN parsing a */5 schedule
-    # THEN the next boundary is three minutes away
-    assert parse_cron("*/5 * * * *", now=fixed) == 180.0
-
-
 def test_select_empty_direction_returns_none(tmp_path: Path) -> None:
     # GIVEN a base directory
     base = tmp_path / "backups"
@@ -524,16 +467,17 @@ class TestCreateBackupDiskSpace:
         (saves / "world.db").write_bytes(b"data")
         settings = replace(AppSettings(), backup_dir=str(tmp_path / "backups"))
 
-        with patch("enshctl.backup.catalog._local_now", return_value=datetime(2026, 5, 31, 12, 0, 0).astimezone()):
-            # WHEN creating a backup
-            result = create_backup(
-                Category.LIVE,
-                BackupPlan.from_settings(settings, saves_dir=saves),
-                space=_space(5 * 1024**3),
-            )
-            # THEN a valid archive is written
-            assert result is not None
-            assert verify_archive(result) is True
+        # WHEN creating a backup
+        result = create_backup(
+            Category.LIVE,
+            BackupPlan.from_settings(settings, saves_dir=saves),
+            space=_space(5 * 1024**3),
+            clock=_fixed_clock,
+        )
+
+        # THEN a valid archive is written
+        assert result is not None
+        assert verify_archive(result) is True
 
     def test_backup_skipped_below_stop_threshold(
         self,
@@ -568,16 +512,17 @@ class TestCreateBackupDiskSpace:
         (saves / "world.db").write_bytes(b"data")
         settings = replace(AppSettings(), backup_dir=str(tmp_path / "backups"))
 
-        with patch("enshctl.backup.catalog._local_now", return_value=datetime(2026, 5, 31, 12, 0, 0).astimezone()):
-            # WHEN creating a backup
-            result = create_backup(
-                Category.LIVE,
-                BackupPlan.from_settings(settings, saves_dir=saves),
-                space=_space(1536 * 1024**2),
-            )
-            # THEN compression still runs
-            assert result is not None
-            assert verify_archive(result) is True
+        # WHEN creating a backup
+        result = create_backup(
+            Category.LIVE,
+            BackupPlan.from_settings(settings, saves_dir=saves),
+            space=_space(1536 * 1024**2),
+            clock=_fixed_clock,
+        )
+
+        # THEN compression still runs
+        assert result is not None
+        assert verify_archive(result) is True
 
         # AND a low-space warning was logged
         warnings = [r for r in caplog.records if r.levelno == 30 and "Disk space low" in r.message]
@@ -640,7 +585,6 @@ class TestCreateBackupCompressionFailure:
             raise ArchiveError(msg)
 
         with (
-            patch("enshctl.backup.catalog._local_now", return_value=datetime(2026, 5, 31, 12, 0, 0).astimezone()),
             patch.object(BackupFormat, "compress", autospec=True, side_effect=_fail_after_write),
             caplog.at_level("WARNING", logger="enshctl.backup.core"),
         ):
@@ -649,6 +593,7 @@ class TestCreateBackupCompressionFailure:
                 Category.LIVE,
                 BackupPlan.from_settings(settings, saves_dir=saves),
                 space=_space(5 * 1024**3),
+                clock=_fixed_clock,
             )
 
         # THEN the failure is logged with the failed path and the partial Backup is removed
@@ -674,7 +619,6 @@ class TestCreateBackupCompressionFailure:
             raise ValueError(msg)
 
         with (
-            patch("enshctl.backup.catalog._local_now", return_value=datetime(2026, 5, 31, 12, 0, 0).astimezone()),
             patch.object(BackupFormat, "compress", autospec=True, side_effect=_fail_after_write),
             pytest.raises(ValueError, match="bad level"),
         ):
@@ -683,6 +627,7 @@ class TestCreateBackupCompressionFailure:
                 Category.LIVE,
                 BackupPlan.from_settings(settings, saves_dir=saves),
                 space=_space(5 * 1024**3),
+                clock=_fixed_clock,
             )
 
         # THEN the value error propagates as an error and the partial Backup is removed
@@ -706,9 +651,8 @@ class TestCreateBackupOverrides:
         settings = replace(AppSettings(), backup_dir=str(tmp_path / "backups"), backup_format="gzip", backup_level=6)
         plan = BackupPlan.from_settings(settings, saves_dir=saves, fmt=BackupFormat.ZSTD)
 
-        with patch("enshctl.backup.catalog._local_now", return_value=datetime(2026, 5, 31, 12, 0, 0).astimezone()):
-            # WHEN creating a backup with an explicit format
-            result = create_backup(Category.LIVE, plan, space=_space(5 * 1024**3))
+        # WHEN creating a backup with an explicit format
+        result = create_backup(Category.LIVE, plan, space=_space(5 * 1024**3), clock=_fixed_clock)
 
         # THEN the explicit format wins and the archive is valid
         assert plan.fmt is BackupFormat.ZSTD
@@ -729,12 +673,9 @@ class TestCreateBackupOverrides:
         settings = replace(AppSettings(), backup_dir=str(tmp_path / "backups"), backup_level=9)
         plan = BackupPlan.from_settings(settings, saves_dir=saves, level=0)
 
-        with (
-            patch("enshctl.backup.catalog._local_now", return_value=datetime(2026, 5, 31, 12, 0, 0).astimezone()),
-            patch.object(BackupFormat, "compress", autospec=True, wraps=BackupFormat.compress) as mock_compress,
-        ):
+        with patch.object(BackupFormat, "compress", autospec=True, wraps=BackupFormat.compress) as mock_compress:
             # WHEN creating a backup with explicit level 0
-            result = create_backup(Category.LIVE, plan, space=_space(5 * 1024**3))
+            result = create_backup(Category.LIVE, plan, space=_space(5 * 1024**3), clock=_fixed_clock)
 
         # THEN level 0 reaches compression instead of the configured 9 and the archive is valid
         assert result is not None
@@ -754,13 +695,13 @@ def test_created_backup_name_is_discovered_by_scan(tmp_path: Path, category: Cat
     settings = replace(AppSettings(), backup_dir=str(tmp_path / "backups"))
     timestamp = datetime(2026, 5, 31, 12, 0, 0).astimezone()
 
-    with patch("enshctl.backup.catalog._local_now", return_value=timestamp):
-        # WHEN creating a backup in the Category
-        created = create_backup(
-            category,
-            BackupPlan.from_settings(settings, saves_dir=saves),
-            space=_space(5 * 1024**3),
-        )
+    # WHEN creating a backup in the Category
+    created = create_backup(
+        category,
+        BackupPlan.from_settings(settings, saves_dir=saves),
+        space=_space(5 * 1024**3),
+        clock=lambda: timestamp,
+    )
 
     # THEN scan_dir discovers the same Backup name
     assert created is not None

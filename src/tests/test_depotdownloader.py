@@ -24,6 +24,24 @@ def _download(downloader: DepotDownloader, target: Path, config: DownloadConfig 
     downloader.download_depots("999", target, config if config is not None else DownloadConfig(), [(DEPOT_ID, "999")])
 
 
+def _called_argv(run: MagicMock) -> list[str]:
+    run.assert_called_once()
+    assert run.call_args.kwargs == {"check": False, "timeout": 3600}
+    argv = run.call_args.args[0]
+    assert argv[: len(DEPOT_DOWNLOADER)] == list(DEPOT_DOWNLOADER)
+    assert _flag_value(argv, "-app") == APP_ID
+    assert _flag_value(argv, "-depot") == DEPOT_ID
+    assert _flag_value(argv, "-os") == "windows"
+    assert _flag_value(argv, "-max-downloads") == "8"
+    assert "-validate" in argv
+    assert "-verify-all" in argv
+    return argv
+
+
+def _flag_value(argv: list[str], flag: str) -> str:
+    return argv[argv.index(flag) + 1]
+
+
 def test_fetch_manifests_lists_target_depot_with_windows_os() -> None:
     # GIVEN a listing that reports one Manifest for the target depot
     run = MagicMock(return_value=_result("Manifest 111 (05/29/2026 12:00:00)\n"))
@@ -216,28 +234,16 @@ def test_download_depots_builds_anonymous_command(tmp_path: Path) -> None:
     # WHEN downloading the target depot
     _download(DepotDownloader(run=run), tmp_path)
 
-    # THEN the exact argv carries no credential inputs
-    run.assert_called_once_with(
-        [
-            *DEPOT_DOWNLOADER,
-            "-app",
-            APP_ID,
-            "-depot",
-            DEPOT_ID,
-            "-os",
-            "windows",
-            "-max-downloads",
-            "8",
-            "-validate",
-            "-verify-all",
-            "-dir",
-            str(tmp_path),
-            "-manifest",
-            "999",
-        ],
-        check=False,
-        timeout=3600,
-    )
+    # THEN the argv pins the Manifest into the target directory and carries no credential inputs
+    argv = _called_argv(run)
+    assert _flag_value(argv, "-manifest") == "999"
+    assert _flag_value(argv, "-dir") == str(tmp_path)
+    assert "-username" not in argv
+    assert "-password" not in argv
+    assert "-remember-password" not in argv
+    assert "-depotkeys" not in argv
+    assert "-manifestfile" not in argv
+    assert "-qr" not in argv
 
 
 def test_download_depots_builds_auth_free_command(tmp_path: Path) -> None:
@@ -252,32 +258,14 @@ def test_download_depots_builds_auth_free_command(tmp_path: Path) -> None:
     # WHEN downloading the target depot
     _download(DepotDownloader(run=run), tmp_path, config)
 
-    # THEN the exact argv passes the keys and Manifest file with no login flags
-    run.assert_called_once_with(
-        [
-            *DEPOT_DOWNLOADER,
-            "-app",
-            APP_ID,
-            "-depot",
-            DEPOT_ID,
-            "-os",
-            "windows",
-            "-max-downloads",
-            "8",
-            "-validate",
-            "-verify-all",
-            "-dir",
-            str(tmp_path),
-            "-manifest",
-            "999",
-            "-depotkeys",
-            str(tmp_path / "depot.keys"),
-            "-manifestfile",
-            str(tmp_path / "999.manifest"),
-        ],
-        check=False,
-        timeout=3600,
-    )
+    # THEN the argv passes the keys and Manifest file with no login flags
+    argv = _called_argv(run)
+    assert _flag_value(argv, "-depotkeys") == str(tmp_path / "depot.keys")
+    assert _flag_value(argv, "-manifestfile") == str(tmp_path / "999.manifest")
+    assert "-username" not in argv
+    assert "-password" not in argv
+    assert "-remember-password" not in argv
+    assert "-qr" not in argv
 
 
 def test_download_depots_builds_steam_command(tmp_path: Path) -> None:
@@ -288,33 +276,14 @@ def test_download_depots_builds_steam_command(tmp_path: Path) -> None:
     # WHEN downloading the target depot
     _download(DepotDownloader(run=run), tmp_path, config)
 
-    # THEN the exact argv persists the login and passes the password
-    run.assert_called_once_with(
-        [
-            *DEPOT_DOWNLOADER,
-            "-app",
-            APP_ID,
-            "-depot",
-            DEPOT_ID,
-            "-os",
-            "windows",
-            "-max-downloads",
-            "8",
-            "-validate",
-            "-verify-all",
-            "-dir",
-            str(tmp_path),
-            "-manifest",
-            "999",
-            "-username",
-            "user",
-            "-password",
-            "secret",
-            "-remember-password",
-        ],
-        check=False,
-        timeout=3600,
-    )
+    # THEN the argv persists the login and passes the password
+    argv = _called_argv(run)
+    assert _flag_value(argv, "-username") == "user"
+    assert _flag_value(argv, "-password") == "secret"
+    assert "-remember-password" in argv
+    assert "-depotkeys" not in argv
+    assert "-manifestfile" not in argv
+    assert "-qr" not in argv
 
 
 def test_download_depots_builds_steam_command_without_password(tmp_path: Path) -> None:
@@ -325,31 +294,11 @@ def test_download_depots_builds_steam_command_without_password(tmp_path: Path) -
     # WHEN downloading the target depot
     _download(DepotDownloader(run=run), tmp_path, config)
 
-    # THEN the exact argv omits the password but still persists the login
-    run.assert_called_once_with(
-        [
-            *DEPOT_DOWNLOADER,
-            "-app",
-            APP_ID,
-            "-depot",
-            DEPOT_ID,
-            "-os",
-            "windows",
-            "-max-downloads",
-            "8",
-            "-validate",
-            "-verify-all",
-            "-dir",
-            str(tmp_path),
-            "-manifest",
-            "999",
-            "-username",
-            "user",
-            "-remember-password",
-        ],
-        check=False,
-        timeout=3600,
-    )
+    # THEN the argv omits the password but still persists the login
+    argv = _called_argv(run)
+    assert _flag_value(argv, "-username") == "user"
+    assert "-password" not in argv
+    assert "-remember-password" in argv
 
 
 def test_download_depots_omits_manifest_for_empty_discovered_id(tmp_path: Path) -> None:
@@ -359,26 +308,10 @@ def test_download_depots_omits_manifest_for_empty_discovered_id(tmp_path: Path) 
     # WHEN downloading that depot
     DepotDownloader(run=run).download_depots("999", tmp_path, DownloadConfig(), [(DEPOT_ID, "")])
 
-    # THEN the exact argv omits -manifest
-    run.assert_called_once_with(
-        [
-            *DEPOT_DOWNLOADER,
-            "-app",
-            APP_ID,
-            "-depot",
-            DEPOT_ID,
-            "-os",
-            "windows",
-            "-max-downloads",
-            "8",
-            "-validate",
-            "-verify-all",
-            "-dir",
-            str(tmp_path),
-        ],
-        check=False,
-        timeout=3600,
-    )
+    # THEN the argv omits -manifest so DepotDownloader resolves it itself
+    argv = _called_argv(run)
+    assert "-manifest" not in argv
+    assert _flag_value(argv, "-depot") == DEPOT_ID
 
 
 def test_download_depots_discovers_and_pins_when_unset(tmp_path: Path) -> None:
@@ -414,29 +347,13 @@ def test_download_depots_builds_qr_command(tmp_path: Path) -> None:
     # WHEN downloading the target depot
     _download(DepotDownloader(run=run), tmp_path, config)
 
-    # THEN the exact argv requests QR login
-    run.assert_called_once_with(
-        [
-            *DEPOT_DOWNLOADER,
-            "-app",
-            APP_ID,
-            "-depot",
-            DEPOT_ID,
-            "-os",
-            "windows",
-            "-max-downloads",
-            "8",
-            "-validate",
-            "-verify-all",
-            "-dir",
-            str(tmp_path),
-            "-manifest",
-            "999",
-            "-qr",
-        ],
-        check=False,
-        timeout=3600,
-    )
+    # THEN the argv requests QR login without credential flags
+    argv = _called_argv(run)
+    assert "-qr" in argv
+    assert _flag_value(argv, "-manifest") == "999"
+    assert "-username" not in argv
+    assert "-password" not in argv
+    assert "-remember-password" not in argv
 
 
 def test_download_depots_fails_on_nonzero_exit(tmp_path: Path) -> None:

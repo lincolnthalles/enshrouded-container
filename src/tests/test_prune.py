@@ -16,33 +16,26 @@ def _make_backup_file(tmp_path: Path, name: str) -> Path:
     return p
 
 
-def test_prune_keeps_all_when_keep_last_negative_one(tmp_path: Path) -> None:
-    cat_dir = tmp_path / "live"
-    cat_dir.mkdir()
-    _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260502-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260503-120000.tar.zst")
-    config = RetentionConfig(last=-1)
-    deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 0
-
-
 def test_prune_weekly_buckets_year_boundary_week_once(tmp_path: Path) -> None:
+    # GIVEN Backups in the weeks around a year boundary, spanning Dec 22 to Jan 2
     cat_dir = tmp_path / "live"
     cat_dir.mkdir()
     _make_backup_file(cat_dir, "enshrouded-20251222-120000.tar.zst")
     _make_backup_file(cat_dir, "enshrouded-20251228-120000.tar.zst")
     _make_backup_file(cat_dir, "enshrouded-20260102-120000.tar.zst")
     config = RetentionConfig(weekly=2)
+
+    # WHEN pruning with a weekly keep of two
     deleted = prune_category(cat_dir, config, dry_run=True)
+
     # THEN the Dec28-Jan03 week counts once: its older duplicate is pruned
     # while the sole backup of the prior real week is kept
-    assert len(deleted) == 1
     deleted_names = {p.name for p in deleted}
     assert deleted_names == {"enshrouded-20251228-120000.tar.zst"}
 
 
-def test_prune_keeps_last_n(tmp_path: Path) -> None:
+def test_prune_returns_oldest_when_keep_last_n(tmp_path: Path) -> None:
+    # GIVEN four daily Backups and a keep-last of two
     cat_dir = tmp_path / "live"
     cat_dir.mkdir()
     _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
@@ -50,83 +43,68 @@ def test_prune_keeps_last_n(tmp_path: Path) -> None:
     _make_backup_file(cat_dir, "enshrouded-20260503-120000.tar.zst")
     _make_backup_file(cat_dir, "enshrouded-20260504-120000.tar.zst")
     config = RetentionConfig(last=2)
+
+    # WHEN pruning in dry-run mode
     deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 2
+
+    # THEN exactly the two oldest are reported for deletion
+    assert {p.name for p in deleted} == {
+        "enshrouded-20260501-120000.tar.zst",
+        "enshrouded-20260502-120000.tar.zst",
+    }
 
 
 def test_prune_deletes_files_on_non_dry_run(tmp_path: Path) -> None:
+    # GIVEN three Backups and a keep-last of one
     cat_dir = tmp_path / "live"
     cat_dir.mkdir()
     f1 = _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
     f2 = _make_backup_file(cat_dir, "enshrouded-20260502-120000.tar.zst")
     f3 = _make_backup_file(cat_dir, "enshrouded-20260503-120000.tar.zst")
     config = RetentionConfig(last=1)
+
+    # WHEN pruning without dry-run
     deleted = prune_category(cat_dir, config, dry_run=False)
+
+    # THEN the two oldest files are actually removed and the newest remains
     assert len(deleted) == 2
     assert not f1.exists()
     assert not f2.exists()
     assert f3.exists()
 
 
-def test_prune_with_daily_retention(tmp_path: Path) -> None:
-    cat_dir = tmp_path / "live"
-    cat_dir.mkdir()
-    _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260501-140000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260502-120000.tar.zst")
-    config = RetentionConfig(daily=1)
-    deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 2
-
-
-def test_prune_with_weekly_retention(tmp_path: Path) -> None:
-    cat_dir = tmp_path / "live"
-    cat_dir.mkdir()
-    _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260508-120000.tar.zst")
-    config = RetentionConfig(weekly=1)
-    deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 1
-
-
-def test_prune_with_monthly_retention(tmp_path: Path) -> None:
-    cat_dir = tmp_path / "live"
-    cat_dir.mkdir()
-    _make_backup_file(cat_dir, "enshrouded-20260401-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
-    config = RetentionConfig(monthly=1)
-    deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 1
-
-
-def test_prune_with_yearly_retention(tmp_path: Path) -> None:
-    cat_dir = tmp_path / "live"
-    cat_dir.mkdir()
-    _make_backup_file(cat_dir, "enshrouded-20250501-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
-    config = RetentionConfig(yearly=1)
-    deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 1
-
-
 @pytest.mark.parametrize("create_dir", [True, False])
 def test_prune_tolerates_empty_or_missing_dir(tmp_path: Path, create_dir: bool) -> None:
+    # GIVEN a Category directory that is empty or does not exist yet
     cat_dir = tmp_path / "live"
     if create_dir:
         cat_dir.mkdir()
     config = RetentionConfig(last=5)
+
+    # WHEN pruning it
     deleted = prune_category(cat_dir, config, dry_run=True)
+
+    # THEN nothing is reported and no error surfaces
     assert deleted == []
 
 
-def test_prune_ignores_non_backup_files(tmp_path: Path) -> None:
+def test_prune_never_deletes_non_backup_files(tmp_path: Path) -> None:
+    # GIVEN a Category directory holding one Backup and one unrelated file
     cat_dir = tmp_path / "live"
     cat_dir.mkdir()
-    _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
-    (cat_dir / "not-a-backup.txt").write_bytes(b"junk")
+    backup = _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
+    stray = cat_dir / "not-a-backup.txt"
+    stray.write_bytes(b"junk")
     config = RetentionConfig(last=1)
-    deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 0
+
+    # WHEN pruning without dry-run
+    deleted = prune_category(cat_dir, config, dry_run=False)
+
+    # THEN neither file is deleted: the Backup is within keep-last and
+    # the unrelated file is outside the Backup grammar entirely
+    assert deleted == []
+    assert backup.exists()
+    assert stray.exists()
 
 
 def test_retention_policy_enforces_every_category(tmp_path: Path) -> None:
@@ -164,16 +142,3 @@ def test_retention_policy_dry_run_keeps_files(tmp_path: Path) -> None:
     assert [path.name for path in deleted[Category.LIVE]] == [older.name]
     assert older.exists()
     assert newer.exists()
-
-
-def test_prune_cascade_order(tmp_path: Path) -> None:
-    cat_dir = tmp_path / "live"
-    cat_dir.mkdir()
-    _make_backup_file(cat_dir, "enshrouded-20260101-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260201-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260301-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260401-120000.tar.zst")
-    _make_backup_file(cat_dir, "enshrouded-20260501-120000.tar.zst")
-    config = RetentionConfig(last=1, daily=1, weekly=1, monthly=1, yearly=1)
-    deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 4

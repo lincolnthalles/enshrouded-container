@@ -188,15 +188,16 @@ def test_packet_wake_ignores_outgoing_frames(tmp_path: Path) -> None:
             stop.set()
             return frame, ("eth0", 0, 4, 1, b"")
 
+    outgoing = _OutgoingSocket([])
     source = PacketWake(
         QueryEndpoint("127.0.0.1", 15637),
         interface_root=tmp_path,
-        socket_factory=lambda _interface: _OutgoingSocket([]),
+        socket_factory=lambda _interface: outgoing,
     )
     assert source.arm() is True
 
     # WHEN polling
-    with patch("enshctl.lifecycle.wake.select.select", return_value=([source._sockets[0]], [], [])):
+    with patch("enshctl.lifecycle.wake.select.select", return_value=([outgoing], [], [])):
         event = source.wait(stop, timeout=1)
 
     # THEN the outgoing frame does not wake the server
@@ -297,10 +298,17 @@ def test_packet_wake_logs_denied_source_after_rearm(
     denied = _ipv4_frame(b"hello", destination_port=15637)
     stops = [threading.Event(), threading.Event()]
     sockets = [_ExhaustibleSocket([denied], stops[0]), _ExhaustibleSocket([denied], stops[1])]
+    armed: list[_ExhaustibleSocket] = []
+
+    def _factory(_interface: str) -> _ExhaustibleSocket:
+        sock = sockets.pop(0)
+        armed.append(sock)
+        return sock
+
     source = PacketWake(
         QueryEndpoint("127.0.0.1", 15637),
         interface_root=tmp_path,
-        socket_factory=lambda _interface: sockets.pop(0),
+        socket_factory=_factory,
         deny_sources=(IPv4Network("192.0.2.0/24"),),
     )
 
@@ -308,7 +316,7 @@ def test_packet_wake_logs_denied_source_after_rearm(
     with caplog.at_level("INFO", logger="enshctl.lifecycle.wake"):
         for stop in stops:
             assert source.arm() is True
-            with patch("enshctl.lifecycle.wake.select.select", return_value=([source._sockets[0]], [], [])):
+            with patch("enshctl.lifecycle.wake.select.select", return_value=([armed[-1]], [], [])):
                 assert source.wait(stop, timeout=0.01) is None
             source.close()
 
