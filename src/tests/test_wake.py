@@ -435,28 +435,16 @@ def test_fallback_wake_uses_queue_when_packet_unavailable() -> None:
     assert queue.arm_called is True
 
 
-def test_fallback_wake_can_arm_refuses_queue_when_source_filtering_is_required() -> None:
-    # GIVEN packet capture unavailable and a deny list that queue polling cannot enforce
-    packet = _FakeWake(armed=False)
-    queue = _FakeWake(armed=True)
-    source = FallbackWake(packet, queue, requires_packet_capture=True)
-
-    # WHEN checking availability
-    # THEN the queue fallback is not considered
-    assert source.can_arm() is False
-
-
 def test_fallback_wake_refuses_queue_when_source_filtering_is_required() -> None:
     # GIVEN packet capture unavailable and a deny list that queue polling cannot enforce
     packet = _FakeWake(armed=False)
     queue = _FakeWake(armed=True)
     source = FallbackWake(packet, queue, requires_packet_capture=True)
 
-    # WHEN arming
-    armed = source.arm()
-
-    # THEN the wake source is unavailable and the queue fallback is not armed
-    assert armed is False
+    # WHEN checking and attempting to arm
+    # THEN the wake source is unavailable and the queue fallback is not considered or armed
+    assert source.can_arm() is False
+    assert source.arm() is False
     assert queue.arm_called is False
 
 

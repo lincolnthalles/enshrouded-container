@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING
 
+import pytest
 from enshctl.backup.category import CATEGORIES, Category
 from enshctl.retention import RetentionConfig, RetentionPolicy, prune_category
 
@@ -108,19 +109,14 @@ def test_prune_with_yearly_retention(tmp_path: Path) -> None:
     assert len(deleted) == 1
 
 
-def test_prune_empty_dir(tmp_path: Path) -> None:
+@pytest.mark.parametrize("create_dir", [True, False])
+def test_prune_tolerates_empty_or_missing_dir(tmp_path: Path, create_dir: bool) -> None:
     cat_dir = tmp_path / "live"
-    cat_dir.mkdir()
+    if create_dir:
+        cat_dir.mkdir()
     config = RetentionConfig(last=5)
     deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 0
-
-
-def test_prune_nonexistent_dir(tmp_path: Path) -> None:
-    cat_dir = tmp_path / "nonexistent"
-    config = RetentionConfig(last=5)
-    deleted = prune_category(cat_dir, config, dry_run=True)
-    assert len(deleted) == 0
+    assert deleted == []
 
 
 def test_prune_ignores_non_backup_files(tmp_path: Path) -> None:

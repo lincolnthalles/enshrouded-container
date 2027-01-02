@@ -50,30 +50,24 @@ def _mark_zip_unsupported(archive: Path) -> None:
     archive.write_bytes(bytes(data))
 
 
-def test_backup_format_zstd() -> None:
-    fmt = BackupFormat.ZSTD
-    assert fmt.get_extension() == ".tar.zst"
-    assert fmt.get_max_level() == 22
-    assert fmt.clamp_level(19) == 19
-    assert fmt.clamp_level(25) == 22
-    assert fmt.clamp_level(0) == 0
-
-
-def test_backup_format_gzip() -> None:
-    fmt = BackupFormat.GZIP
-    assert fmt.get_extension() == ".tar.gz"
-    assert fmt.get_max_level() == 9
-    assert fmt.clamp_level(9) == 9
-    assert fmt.clamp_level(15) == 9
-    assert fmt.clamp_level(0) == 0
-
-
-def test_backup_format_zip() -> None:
-    fmt = BackupFormat.ZIP
-    assert fmt.get_extension() == ".zip"
-    assert fmt.get_max_level() == 9
-    assert fmt.clamp_level(3) == 3
-    assert fmt.clamp_level(12) == 9
+@pytest.mark.parametrize(
+    ("fmt", "level", "expected"),
+    [
+        (BackupFormat.ZSTD, 0, 0),
+        (BackupFormat.ZSTD, 19, 19),
+        (BackupFormat.ZSTD, 25, 22),
+        (BackupFormat.GZIP, 0, 0),
+        (BackupFormat.GZIP, 9, 9),
+        (BackupFormat.GZIP, 15, 9),
+        (BackupFormat.ZIP, 3, 3),
+        (BackupFormat.ZIP, 12, 9),
+    ],
+)
+def test_backup_format_clamps_level(fmt: BackupFormat, level: int, expected: int) -> None:
+    # GIVEN a compression format and a requested level
+    # WHEN clamping the level
+    # THEN the level is bounded to the format maximum
+    assert fmt.clamp_level(level) == expected
 
 
 @pytest.mark.parametrize("fmt", list(BackupFormat))

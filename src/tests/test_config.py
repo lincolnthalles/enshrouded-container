@@ -231,28 +231,23 @@ def test_generated_save_dir_defaults_when_invalid_json(
     assert "Could not read Generated config" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "/data",
+        "/",
+        "/data/saves/../backups",
+        "//data/backups",
+    ],
+)
 def test_generated_save_dir_defaults_when_unsafe(
     tmp_path: Path,
+    configured: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # GIVEN a Generated config whose save directory overlaps protected data
     config_file = tmp_path / "enshrouded_server.json"
-    config_file.write_text('{"saveDirectory": "/data"}')
-    with caplog.at_level("WARNING", logger="enshctl.config"):
-        # WHEN resolving the save directory
-        result = _read_save_dir(config_file, backup_dir=Path("/data/backups"))
-    # THEN the volume default is used with a warning
-    assert result == SAVE_DIR
-    assert "overlaps protected path" in caplog.text
-
-
-def test_generated_save_dir_defaults_when_root(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # GIVEN a Generated config pointing saves at the filesystem root
-    config_file = tmp_path / "enshrouded_server.json"
-    config_file.write_text('{"saveDirectory": "/"}')
+    config_file.write_text(json.dumps({"saveDirectory": configured}))
     with caplog.at_level("WARNING", logger="enshctl.config"):
         # WHEN resolving the save directory
         result = _read_save_dir(config_file, backup_dir=Path("/data/backups"))
@@ -272,36 +267,6 @@ def test_generated_save_dir_defaults_when_unreadable(
     # THEN the volume default is used with a warning
     assert result == SAVE_DIR
     assert "Could not read Generated config" in caplog.text
-
-
-def test_generated_save_dir_defaults_when_traversal(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # GIVEN a traversal path that resolves onto protected backups
-    config_file = tmp_path / "enshrouded_server.json"
-    config_file.write_text('{"saveDirectory": "/data/saves/../backups"}')
-    with caplog.at_level("WARNING", logger="enshctl.config"):
-        # WHEN resolving the save directory
-        result = _read_save_dir(config_file, backup_dir=Path("/data/backups"))
-    # THEN the volume default is used with a warning
-    assert result == SAVE_DIR
-    assert "overlaps protected path" in caplog.text
-
-
-def test_generated_save_dir_defaults_when_double_slash(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # GIVEN an alias path that resolves onto protected backups
-    config_file = tmp_path / "enshrouded_server.json"
-    config_file.write_text('{"saveDirectory": "//data/backups"}')
-    with caplog.at_level("WARNING", logger="enshctl.config"):
-        # WHEN resolving the save directory
-        result = _read_save_dir(config_file, backup_dir=Path("/data/backups"))
-    # THEN the volume default is used with a warning
-    assert result == SAVE_DIR
-    assert "overlaps protected path" in caplog.text
 
 
 def test_generated_save_dir_defaults_when_symlinked_protected(
@@ -342,7 +307,6 @@ def test_generated_save_dir_warns_for_non_string(
     "payload",
     [
         "[]",
-        '{"saveDirectory": 123}',
         '{"saveDirectory": "a\\u0000b"}',
         '{"saveDirectory": "/mnt/\\u0000/saves"}',
     ],
