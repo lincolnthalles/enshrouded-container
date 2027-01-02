@@ -10,60 +10,44 @@ from enshctl.backup.category import Category
 from enshctl.backup_protocol import BackupRequest, Trigger, add_arguments
 
 
-def test_for_trigger_maps_scheduled_live() -> None:
-    # GIVEN a scheduler trigger
-    request = BackupRequest.for_trigger(Trigger.SCHEDULED)
-
-    # THEN it maps to a non-detached live backup
-    assert request == BackupRequest(category=Category.LIVE, detach=False)
-
-
-def test_for_trigger_maps_shutdown_cold() -> None:
-    # GIVEN a shutdown trigger with a lock wait
-    request = BackupRequest.for_trigger(Trigger.SHUTDOWN, wait_seconds=5)
-
-    # THEN it maps to a detached cold backup carrying the wait
-    assert request == BackupRequest(category=Category.COLD, wait_seconds=5, detach=True)
-
-
-def test_for_trigger_maps_update_cold() -> None:
-    # GIVEN an update restart trigger with a lock wait
-    request = BackupRequest.for_trigger(Trigger.UPDATE, wait_seconds=5)
-
-    # THEN it maps to a detached cold backup carrying the wait
-    assert request == BackupRequest(category=Category.COLD, wait_seconds=5, detach=True)
-
-
-def test_for_trigger_maps_restart_cold() -> None:
-    # GIVEN a scheduled restart trigger with a lock wait
-    request = BackupRequest.for_trigger(Trigger.RESTART, wait_seconds=5)
-
-    # THEN it maps to a detached cold backup carrying the wait
-    assert request == BackupRequest(category=Category.COLD, wait_seconds=5, detach=True)
+@pytest.mark.parametrize(
+    ("trigger", "wait_seconds", "expected"),
+    [
+        (Trigger.SCHEDULED, None, BackupRequest(category=Category.LIVE)),
+        (Trigger.SHUTDOWN, 5, BackupRequest(category=Category.COLD, wait_seconds=5, detach=True)),
+        (Trigger.UPDATE, 5, BackupRequest(category=Category.COLD, wait_seconds=5, detach=True)),
+        (Trigger.RESTART, 5, BackupRequest(category=Category.COLD, wait_seconds=5, detach=True)),
+        (Trigger.CRASH, None, BackupRequest(category=Category.EMERGENCY, detach=True)),
+    ],
+)
+def test_for_trigger_maps_backup_request(
+    trigger: Trigger,
+    wait_seconds: int | None,
+    expected: BackupRequest,
+) -> None:
+    # GIVEN a lifecycle trigger and optional lock wait
+    # WHEN building its Backup request
+    # THEN the trigger maps to the expected Category, detachment, and wait
+    if wait_seconds is None:
+        request = BackupRequest.for_trigger(trigger)
+    else:
+        request = BackupRequest.for_trigger(trigger, wait_seconds=wait_seconds)
+    assert request == expected
 
 
-def test_for_trigger_maps_crash_emergency() -> None:
-    # GIVEN a crash trigger
-    request = BackupRequest.for_trigger(Trigger.CRASH)
-
-    # THEN it maps to a detached emergency backup
-    assert request == BackupRequest(category=Category.EMERGENCY, detach=True)
-
-
-def test_manual_trigger_requires_explicit_category() -> None:
-    # GIVEN the manual trigger
-    # WHEN building a request without a Category
-    # THEN it fails instead of guessing
-    with pytest.raises(ValueError, match="explicitly"):
-        BackupRequest.for_trigger(Trigger.MANUAL)
-
-
-def test_recovery_trigger_requires_no_backup() -> None:
-    # GIVEN a recovery restart trigger
-    # WHEN building a Backup request
-    # THEN it fails because recovery restarts do not create backups
-    with pytest.raises(ValueError, match="Recovery"):
-        BackupRequest.for_trigger(Trigger.RECOVERY)
+@pytest.mark.parametrize(
+    ("trigger", "match"),
+    [
+        (Trigger.MANUAL, "explicitly"),
+        (Trigger.RECOVERY, "Recovery"),
+    ],
+)
+def test_for_trigger_rejects_non_backup_triggers(trigger: Trigger, match: str) -> None:
+    # GIVEN a trigger that does not produce a Backup
+    # WHEN building a Backup request for that trigger
+    # THEN it fails with the trigger-specific reason
+    with pytest.raises(ValueError, match=match):
+        BackupRequest.for_trigger(trigger)
 
 
 @pytest.mark.parametrize(

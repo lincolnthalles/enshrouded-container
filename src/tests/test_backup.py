@@ -23,50 +23,55 @@ def _space(free: int) -> SpaceGuard:
     return SpaceGuard(disk_free=lambda _path: free)
 
 
-def test_parse_live_backup() -> None:
-    result = BackupName.from_filename("enshrouded-20260529-120000.tar.zst")
-    assert result == BackupName(
-        timestamp=datetime(2026, 5, 29, 12, 0, 0).astimezone(),
-        category=Category.LIVE,
-        fmt=BackupFormat.ZSTD,
-    )
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        (
+            "enshrouded-20260529-120000.tar.zst",
+            BackupName(
+                timestamp=datetime(2026, 5, 29, 12, 0, 0).astimezone(),
+                category=Category.LIVE,
+                fmt=BackupFormat.ZSTD,
+            ),
+        ),
+        (
+            "enshrouded-20260529-180000-cold.tar.zst",
+            BackupName(
+                timestamp=datetime(2026, 5, 29, 18, 0, 0).astimezone(),
+                category=Category.COLD,
+                fmt=BackupFormat.ZSTD,
+            ),
+        ),
+        (
+            "enshrouded-20260529-034522-emergency.tar.gz",
+            BackupName(
+                timestamp=datetime(2026, 5, 29, 3, 45, 22).astimezone(),
+                category=Category.EMERGENCY,
+                fmt=BackupFormat.GZIP,
+            ),
+        ),
+        (
+            "enshrouded-20260529-120000.zip",
+            BackupName(
+                timestamp=datetime(2026, 5, 29, 12, 0, 0).astimezone(),
+                category=Category.LIVE,
+                fmt=BackupFormat.ZIP,
+            ),
+        ),
+    ],
+)
+def test_parse_backup_filename(filename: str, expected: BackupName) -> None:
+    # GIVEN a valid Backup filename
+    # WHEN parsing it
+    # THEN the full Backup name is returned
+    assert BackupName.from_filename(filename) == expected
 
 
-def test_parse_cold_backup() -> None:
-    result = BackupName.from_filename("enshrouded-20260529-180000-cold.tar.zst")
-    assert result == BackupName(
-        timestamp=datetime(2026, 5, 29, 18, 0, 0).astimezone(),
-        category=Category.COLD,
-        fmt=BackupFormat.ZSTD,
-    )
-
-
-def test_parse_emergency_gzip() -> None:
-    result = BackupName.from_filename("enshrouded-20260529-034522-emergency.tar.gz")
-    assert result == BackupName(
-        timestamp=datetime(2026, 5, 29, 3, 45, 22).astimezone(),
-        category=Category.EMERGENCY,
-        fmt=BackupFormat.GZIP,
-    )
-
-
-def test_parse_zip() -> None:
-    result = BackupName.from_filename("enshrouded-20260529-120000.zip")
-    assert result == BackupName(
-        timestamp=datetime(2026, 5, 29, 12, 0, 0).astimezone(),
-        category=Category.LIVE,
-        fmt=BackupFormat.ZIP,
-    )
-
-
-def test_parse_invalid() -> None:
+def test_parse_invalid_filenames() -> None:
     assert BackupName.from_filename("random.txt") is None
     assert BackupName.from_filename("enshrouded-abc.tar.zst") is None
     assert BackupName.from_filename("backup-20260529-120000.tar.zst") is None
     assert BackupName.from_filename("enshrouded-20260529-120000-warm.tar.zst") is None
-
-
-def test_parse_invalid_date() -> None:
     assert BackupName.from_filename("enshrouded-99999999-999999.tar.zst") is None
 
 
@@ -179,13 +184,15 @@ def test_select_backup_by_file(tmp_path: Path) -> None:
     assert result == target
 
 
-def test_select_backup_by_file_not_found(tmp_path: Path) -> None:
-    # GIVEN backups present
+@pytest.mark.parametrize("file_name", ["nonexistent.tar.zst", "subdir"])
+def test_select_backup_by_file_ignores_missing_and_non_file(tmp_path: Path, file_name: str) -> None:
+    # GIVEN backups present and a subdirectory inside a category
     base = tmp_path / "backups"
     for cat in ("live", "cold", "emergency"):
         (base / cat).mkdir(parents=True)
-    # WHEN selecting a nonexistent filename
-    result = select(base, file="nonexistent.tar.zst")
+    (base / "live" / "subdir").mkdir()
+    # WHEN selecting a nonexistent filename or directory
+    result = select(base, file=file_name)
     # THEN no backup resolves
     assert result is None
 
@@ -268,37 +275,21 @@ def test_select_backup_empty_category_qualifier_means_all(tmp_path: Path) -> Non
     assert result.name == "enshrouded-20260529-130000-cold.tar.zst"
 
 
-def test_select_backup_unknown_category_qualifier_matches_nothing(tmp_path: Path) -> None:
-    # GIVEN a valid live backup
+@pytest.mark.parametrize(("when", "fresh"), [("last:bogus", False), ("30m", False), ("0d", True)])
+def test_select_backup_when_query_does_not_match_returns_none(
+    tmp_path: Path,
+    when: str,
+    fresh: bool,
+) -> None:
+    # GIVEN a category with a fresh or stale live backup
     base = tmp_path / "backups"
     live = base / "live"
     live.mkdir(parents=True)
-    (live / "enshrouded-20260529-120000.tar.zst").write_bytes(b"\x00" * 10)
-    # WHEN selecting with an unknown Category qualifier
+    name = _today_backup("enshrouded-YYYYMMDD-HHMMSS.tar.zst") if fresh else "enshrouded-20260529-120000.tar.zst"
+    (live / name).write_bytes(b"\x00" * 10)
+    # WHEN selecting with an unmatched qualifier, window, or zero-length window
     # THEN nothing resolves
-    assert select(base, when="last:bogus") is None
-
-
-def test_select_backup_no_match(tmp_path: Path) -> None:
-    # GIVEN only a stale backup
-    base = tmp_path / "backups"
-    live = base / "live"
-    live.mkdir(parents=True)
-    f = live / "enshrouded-20260529-120000.tar.zst"
-    f.write_bytes(b"\x00" * 10)
-    # WHEN selecting within the last 30 minutes
-    # THEN nothing resolves
-    assert select(base, when="30m") is None
-
-
-def test_select_backup_invalid_direction(tmp_path: Path) -> None:
-    # GIVEN a base directory
-    base = tmp_path / "backups"
-    base.mkdir()
-    # WHEN selecting with an invalid direction
-    # THEN nothing resolves
-    assert select(base, when="bogus") is None
-    assert select(base, when="42x") is None
+    assert select(base, when=when) is None
 
 
 def test_select_backup_by_file_rejects_escape(tmp_path: Path) -> None:
@@ -313,45 +304,15 @@ def test_select_backup_by_file_rejects_escape(tmp_path: Path) -> None:
     assert select(base, file="../outside.tar.zst") is None
 
 
-def test_select_backup_by_file_rejects_directory(tmp_path: Path) -> None:
-    # GIVEN a subdirectory inside a category
-    base = tmp_path / "backups"
-    (base / "live" / "subdir").mkdir(parents=True)
-    # WHEN selecting the directory name
-    # THEN nothing resolves
-    assert select(base, file="subdir") is None
-
-
-def test_select_backup_when_zero_window_matches_nothing(tmp_path: Path) -> None:
-    # GIVEN a backup created now
-    base = tmp_path / "backups"
-    live = base / "live"
-    live.mkdir(parents=True)
-    name = _today_backup("enshrouded-YYYYMMDD-HHMMSS.tar.zst")
-    (live / name).write_bytes(b"\x00" * 10)
-    # WHEN selecting within a zero-length window
-    # THEN nothing resolves
-    assert select(base, when="0d") is None
-
-
-def test_select_backup_when_overflow_matches_nothing(tmp_path: Path) -> None:
-    # GIVEN a base directory
+@pytest.mark.parametrize("when", [None, "bogus", "42x", "999999999999999999999d", "3000000d", "25000M"])
+def test_select_backup_empty_or_overflow_query_returns_none(tmp_path: Path, when: str | None) -> None:
+    # GIVEN an empty base directory
     base = tmp_path / "backups"
     base.mkdir()
-    # WHEN selecting with overflowing windows (construction and subtraction paths)
+    # WHEN selecting with no criteria, invalid direction, or overflowing window
     # THEN nothing resolves instead of raising
-    assert select(base, when="999999999999999999999d") is None
-    assert select(base, when="3000000d") is None
-    assert select(base, when="25000M") is None
-
-
-def test_select_backup_no_args(tmp_path: Path) -> None:
-    # GIVEN a base directory and no selection criteria
-    base = tmp_path / "backups"
-    base.mkdir()
-    # WHEN selecting
-    # THEN nothing resolves
-    assert select(base) is None
+    result = select(base) if when is None else select(base, when=when)
+    assert result is None
 
 
 def test_select_backup_by_file_via_settings_dir(tmp_path: Path) -> None:

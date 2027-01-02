@@ -4,6 +4,7 @@ import socket
 import threading
 from typing import Any
 
+import pytest
 from enshctl.config import QueryEndpoint
 from enshctl.lifecycle.a2s import A2SProbe, UdpA2STransport, parse_player_count
 
@@ -82,12 +83,15 @@ def test_probe_returns_none_for_malformed_response() -> None:
     assert result is None
 
 
-def test_parse_player_count_rejects_wrong_header() -> None:
-    assert parse_player_count(b"not a2s") is None
-
-
-def test_parse_player_count_rejects_missing_string() -> None:
-    assert parse_player_count(b"\xff\xff\xff\xffI\x11onestring\x00") is None
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not a2s",
+        b"\xff\xff\xff\xffI\x11onestring\x00",
+    ],
+)
+def test_parse_player_count_rejects_malformed_payload(payload: bytes) -> None:
+    assert parse_player_count(payload) is None
 
 
 def test_udp_transport_returns_none_when_resolution_fails() -> None:

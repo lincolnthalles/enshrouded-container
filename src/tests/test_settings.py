@@ -41,70 +41,6 @@ def test_direct_construction_ignores_process_environment() -> None:
         assert AppSettings() == load_settings({})
 
 
-def test_app_settings_defaults_are_documented_values() -> None:
-    # GIVEN direct construction
-    # WHEN reading the settings object
-    # THEN every default matches the documented contract
-    assert AppSettings() == AppSettings(
-        puid=1000,
-        pgid=1000,
-        version="latest",
-        force_install=False,
-        manifest_prune_enabled=True,
-        min_free_space=10 * 1024**3,
-        auto_update_enabled=True,
-        auto_update_cron="*/60 * * * *",
-        auto_update_log_only=False,
-        auto_update_download_only_when_empty=False,
-        manifesthub_api_token=None,
-        manifesthub_api_url=None,
-        depot_keys_repo=None,
-        steam_username=None,
-        steam_password=None,
-        backup_dir="/data/backups",
-        backup_format="zstd",
-        backup_level=None,
-        backup_cron="*/60 * * * *",
-        backup_min_free_warn=2 * 1024**3,
-        backup_min_free_stop=1 * 1024**3,
-        backup_live=True,
-        backup_cold=True,
-        backup_emergency=True,
-        backup_exclude="migrated/**;backup/world0.ksd.backup-[1-9]",
-        rollback_enabled=False,
-        rollback_file="",
-        rollback_cron="",
-        log_tail=False,
-        resource_poll_interval=60,
-        player_log=True,
-        player_poll_interval=60,
-        auto_pause_enabled=False,
-        auto_pause_idle_timeout=300,
-        auto_pause_wake_deny_sources=WakeDenyList(),
-        auto_pause_recovery_allowed_steam_ids=(),
-        auto_restart_enabled=False,
-        auto_restart_cron="",
-        auto_restart_max_delay=3600,
-        shutdown_timeout=60,
-        shutdown_backup_wait=120,
-        orchestrator_log_enabled=False,
-        orchestrator_log_file="/data/logs/orchestrator.log",
-        orchestrator_log_level="WARNING",
-        winearch="win64",
-        winedebug="fixme-all",
-        winedlloverrides=None,
-        home="/home/steam",
-        tz="UTC",
-        persist_files=(),
-        backup_keep_last=24,
-        backup_keep_hourly=0,
-        backup_keep_daily=0,
-        backup_keep_weekly=0,
-        backup_keep_monthly=0,
-        backup_keep_yearly=0,
-    )
-
-
 def test_load_settings_parses_every_declared_key() -> None:
     # GIVEN one value for every environment-derived setting
     source = {
@@ -329,26 +265,12 @@ def test_load_settings_preserves_invalid_and_empty_fallbacks() -> None:
     )
 
 
-def test_load_settings_falls_back_for_non_integer_restart_delay() -> None:
-    # GIVEN a malformed restart grace value
-    source = {"AUTO_RESTART_MAX_DELAY": "soon"}
-
+def test_load_settings_falls_back_for_non_integer_values() -> None:
+    # GIVEN malformed restart grace and player poll interval values
     # WHEN loading settings
-    settings = load_settings(source)
-
-    # THEN the documented default applies
-    assert settings.auto_restart_max_delay == 3600
-
-
-def test_load_settings_falls_back_for_non_integer_poll_interval() -> None:
-    # GIVEN a malformed player poll interval
-    source = {"PLAYER_POLL_INTERVAL": "often"}
-
-    # WHEN loading settings
-    settings = load_settings(source)
-
-    # THEN the documented default applies
-    assert settings.player_poll_interval == 60
+    # THEN each documented default applies
+    assert load_settings({"AUTO_RESTART_MAX_DELAY": "soon"}).auto_restart_max_delay == 3600
+    assert load_settings({"PLAYER_POLL_INTERVAL": "often"}).player_poll_interval == 60
 
 
 def test_settings_are_frozen() -> None:

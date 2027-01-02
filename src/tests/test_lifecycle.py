@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import IO, TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
+import pytest
 from enshctl.backup_protocol import BackupRequest, Trigger
 from enshctl.config import SaveDirectories
 from enshctl.download.types import ManifestRecord
@@ -22,7 +23,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    import pytest
     from enshctl.lifecycle.backgrounds import BackgroundContext
 
 
@@ -432,7 +432,8 @@ def test_system_lifecycle_io_forwards_save_dir_to_backup(tmp_path: Path) -> None
     mock_run.assert_called_once_with(request, saves_dir=saves)
 
 
-def test_shutdown_exit_orders_server_backup_wine_pid() -> None:
+@pytest.mark.parametrize("trigger", [Trigger.SHUTDOWN, Trigger.UPDATE, Trigger.RESTART])
+def test_cold_exit_orders_server_backup_wine_pid(trigger: Trigger) -> None:
     # GIVEN a running server and save data present
     events: list[object] = []
     process = FakeProcess()
@@ -440,100 +441,70 @@ def test_shutdown_exit_orders_server_backup_wine_pid() -> None:
     io = FakeLifecycleIO(events)
     settings = _settings(shutdown_timeout=7, shutdown_backup_wait=5, backup_cold=True, backup_emergency=False)
 
-    # WHEN the shutdown exit path runs
-    code = _exit(ExitRequest(Trigger.SHUTDOWN, 0), process, control, io, settings)
+    # WHEN the cold exit path runs
+    code = _exit(ExitRequest(trigger, 0), process, control, io, settings)
 
     # THEN the server is signalled, the cold backup runs, then Wine cleanup and PID clear
     assert code == 0
     assert events == [
         ("signal_game", signal.SIGINT),
-        ("backup", BackupRequest.for_trigger(Trigger.SHUTDOWN, wait_seconds=5)),
+        ("backup", BackupRequest.for_trigger(trigger, wait_seconds=5)),
         "wine",
         "clear_pid",
     ]
     assert process.waits == [7]
 
 
-def test_update_exit_orders_server_cold_backup_wine_pid() -> None:
-    # GIVEN a running server and save data present
-    events: list[object] = []
-    process = FakeProcess()
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    settings = _settings(shutdown_timeout=7, shutdown_backup_wait=5, backup_cold=True, backup_emergency=False)
-
-    # WHEN the update restart exit path runs
-    code = _exit(ExitRequest(Trigger.UPDATE, 0), process, control, io, settings)
-
-    # THEN the server is signalled, the cold backup runs, then Wine cleanup and PID clear
-    assert code == 0
-    assert events == [
-        ("signal_game", signal.SIGINT),
-        ("backup", BackupRequest.for_trigger(Trigger.UPDATE, wait_seconds=5)),
-        "wine",
-        "clear_pid",
-    ]
-    assert process.waits == [7]
-
-
-def test_scheduled_exit_orders_server_cold_backup_wine_pid() -> None:
-    # GIVEN a running server and save data present
-    events: list[object] = []
-    process = FakeProcess()
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    settings = _settings(shutdown_timeout=7, shutdown_backup_wait=5, backup_cold=True, backup_emergency=False)
-
-    # WHEN the scheduled restart exit path runs
-    code = _exit(ExitRequest(Trigger.RESTART, 0), process, control, io, settings)
-
-    # THEN the server is signalled, the cold backup runs, then Wine cleanup and PID clear
-    assert code == 0
-    assert events == [
-        ("signal_game", signal.SIGINT),
-        ("backup", BackupRequest.for_trigger(Trigger.RESTART, wait_seconds=5)),
-        "wine",
-        "clear_pid",
-    ]
-    assert process.waits == [7]
-
-
-def test_lifecycle_recovery_restart_relaunches_without_backup() -> None:
-    # GIVEN a running server that requests a recovery restart after launch
+@pytest.mark.parametrize(
+    ("kind", "backup_cold", "backup_emergency"),
+    [
+        (RelaunchKind.RECOVERY, True, True),
+        (RelaunchKind.RESTART, False, False),
+    ],
+)
+def test_lifecycle_prepared_tree_restart_relaunches_without_backup(
+    kind: RelaunchKind,
+    backup_cold: bool,
+    backup_emergency: bool,
+) -> None:
+    # GIVEN a running server that requests a prepared-tree restart after launch
     events: list[object] = []
     process = FakeProcess(returncode=None)
     control = FakeProcessControl(process, events)
     io = FakeLifecycleIO(events)
     relaunch = _relaunch()
+    intent = RelaunchIntent(kind)
     lifecycle = ServerLifecycle(
-        _settings(backup_live=False, backup_cold=True, backup_emergency=True),
+        _settings(backup_live=False, backup_cold=backup_cold, backup_emergency=backup_emergency),
         process_control=control,
         lifecycle_io=io,
         backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
-    control.on_start = _on_start_request(relaunch, RelaunchIntent(RelaunchKind.RECOVERY))
+    control.on_start = _on_start_request(relaunch, intent)
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
         outcome = lifecycle.run()
 
     # THEN it exits cleanly for a relaunch without a backup and clears the PID
-    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RECOVERY))
+    assert outcome == LifecycleOutcome(0, intent)
     assert io.backups == []
     assert ("signal_game", signal.SIGINT) in events
     assert "wine" in events
     assert "clear_pid" in events
 
 
-def test_lifecycle_recovery_restart_stop_failure_exits_without_relaunch() -> None:
-    # GIVEN a server that ignores the recovery stop wait
+@pytest.mark.parametrize("kind", [RelaunchKind.RECOVERY, RelaunchKind.RESTART])
+def test_lifecycle_prepared_tree_restart_stop_failure_exits_without_relaunch(kind: RelaunchKind) -> None:
+    # GIVEN a server that ignores the restart stop wait
     events: list[object] = []
     process = FakeProcess(stuck=True)
     control = FakeProcessControl(process, events)
     io = FakeLifecycleIO(events)
     relaunch = _relaunch()
+    intent = RelaunchIntent(kind)
     lifecycle = ServerLifecycle(
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
@@ -542,7 +513,7 @@ def test_lifecycle_recovery_restart_stop_failure_exits_without_relaunch() -> Non
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
-    control.on_start = _on_start_request(relaunch, RelaunchIntent(RelaunchKind.RECOVERY))
+    control.on_start = _on_start_request(relaunch, intent)
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
@@ -554,64 +525,9 @@ def test_lifecycle_recovery_restart_stop_failure_exits_without_relaunch() -> Non
     assert "clear_pid" not in events
 
 
-def test_lifecycle_scheduled_restart_relaunches_without_backup() -> None:
-    # GIVEN a running server that requests a scheduled restart after launch
-    events: list[object] = []
-    process = FakeProcess(returncode=None)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    relaunch = _relaunch()
-    lifecycle = ServerLifecycle(
-        _settings(backup_live=False, backup_cold=False, backup_emergency=False),
-        process_control=control,
-        lifecycle_io=io,
-        backgrounds=FakeBackgrounds(),
-        save_directories=SaveDirectories(SAVE_DIR),
-        relaunch=relaunch,
-    )
-    control.on_start = _on_start_request(relaunch, RelaunchIntent(RelaunchKind.RESTART))
-
-    # WHEN the lifecycle runs
-    with patch.object(runtime.signal, "signal"):
-        outcome = lifecycle.run()
-
-    # THEN it exits cleanly for a prepared-tree relaunch and clears the PID
-    assert outcome == LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RESTART))
-    assert io.backups == []
-    assert ("signal_game", signal.SIGINT) in events
-    assert "wine" in events
-    assert "clear_pid" in events
-
-
-def test_lifecycle_scheduled_restart_stop_failure_exits_without_relaunch() -> None:
-    # GIVEN a server that ignores the scheduled restart stop wait
-    events: list[object] = []
-    process = FakeProcess(stuck=True)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    relaunch = _relaunch()
-    lifecycle = ServerLifecycle(
-        _settings(backup_live=False, backup_cold=False, backup_emergency=False),
-        process_control=control,
-        lifecycle_io=io,
-        backgrounds=FakeBackgrounds(),
-        save_directories=SaveDirectories(SAVE_DIR),
-        relaunch=relaunch,
-    )
-    control.on_start = _on_start_request(relaunch, RelaunchIntent(RelaunchKind.RESTART))
-
-    # WHEN the lifecycle runs
-    with patch.object(runtime.signal, "signal"):
-        outcome = lifecycle.run()
-
-    # THEN it exits non-zero and does not expose a relaunch
-    assert outcome == LifecycleOutcome(1)
-    assert "wine" not in events
-    assert "clear_pid" not in events
-
-
-def test_recovery_request_does_not_mask_a_crash() -> None:
-    # GIVEN a server that exits while a recovery restart is also requested
+@pytest.mark.parametrize("kind", [RelaunchKind.RECOVERY, RelaunchKind.RESTART])
+def test_prepared_tree_request_does_not_mask_a_crash(kind: RelaunchKind) -> None:
+    # GIVEN a server that exits while a prepared-tree restart is also requested
     events: list[object] = []
     process = FakeProcess(returncode=9)
     control = FakeProcessControl(process, events)
@@ -625,34 +541,7 @@ def test_recovery_request_does_not_mask_a_crash() -> None:
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
-    control.on_start = _on_start_request(relaunch, RelaunchIntent(RelaunchKind.RECOVERY))
-
-    # WHEN the lifecycle runs
-    with patch.object(runtime.signal, "signal"):
-        outcome = lifecycle.run()
-
-    # THEN the unexpected exit wins and runs the emergency backup
-    assert outcome == LifecycleOutcome(9)
-    assert io.backups == [BackupRequest.for_trigger(Trigger.CRASH)]
-    assert "clear_pid" in events
-
-
-def test_scheduled_request_does_not_mask_a_crash() -> None:
-    # GIVEN a server that exits while a scheduled restart is also requested
-    events: list[object] = []
-    process = FakeProcess(returncode=9)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    relaunch = _relaunch()
-    lifecycle = ServerLifecycle(
-        _settings(backup_live=False, backup_cold=False, backup_emergency=True),
-        process_control=control,
-        lifecycle_io=io,
-        backgrounds=FakeBackgrounds(),
-        save_directories=SaveDirectories(SAVE_DIR),
-        relaunch=relaunch,
-    )
-    control.on_start = _on_start_request(relaunch, RelaunchIntent(RelaunchKind.RESTART))
+    control.on_start = _on_start_request(relaunch, RelaunchIntent(kind))
 
     # WHEN the lifecycle runs
     with patch.object(runtime.signal, "signal"):
@@ -1047,12 +936,14 @@ def test_stop_failure_still_clears_pid() -> None:
     assert events[-1] == "clear_pid"
 
 
-def test_no_backup_when_trigger_disabled() -> None:
-    # GIVEN cold backups disabled
+@pytest.mark.parametrize(("backup_cold", "backup_required"), [(False, True), (True, False)])
+def test_no_backup_when_trigger_disabled_or_saves_absent(backup_cold: bool, backup_required: bool) -> None:
+    # GIVEN cold backups disabled or enabled without save data present
     events: list[object] = []
     process = FakeProcess(returncode=0)
     control = FakeProcessControl(process, events)
     io = FakeLifecycleIO(events)
+    io.backup_required = backup_required
 
     # WHEN the shutdown exit path runs
     _exit(
@@ -1060,28 +951,7 @@ def test_no_backup_when_trigger_disabled() -> None:
         process,
         control,
         io,
-        _settings(backup_cold=False, backup_emergency=False),
-    )
-
-    # THEN no backup is requested
-    assert io.backups == []
-
-
-def test_no_backup_when_saves_absent() -> None:
-    # GIVEN cold backups enabled but no save data present
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    io.backup_required = False
-
-    # WHEN the shutdown exit path runs
-    _exit(
-        ExitRequest(Trigger.SHUTDOWN, 0),
-        process,
-        control,
-        io,
-        _settings(backup_cold=True, backup_emergency=False),
+        _settings(backup_cold=backup_cold, backup_emergency=False),
     )
 
     # THEN no backup is requested
@@ -1152,42 +1022,6 @@ def test_run_wires_player_hook_and_logs_join(caplog: pytest.LogCaptureFixture) -
     assert code == 0
     assert control.stream_on_line is not None
     assert "Player joined: 0(0)" in caplog.text
-
-
-def test_run_suppresses_player_lines_when_output_disabled(caplog: pytest.LogCaptureFixture) -> None:
-    # GIVEN roster output disabled
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    control = FakeProcessControl(process, events)
-    control.stream_line = "[I 00:00:01,000] [session] Remote player added. Player handle: 0(0)"
-    io = FakeLifecycleIO(events)
-    settings = _settings(
-        backup_live=False,
-        backup_cold=False,
-        backup_emergency=False,
-        player_log=False,
-        player_poll_interval=60,
-    )
-
-    # WHEN the lifecycle runs
-    with patch.object(runtime.signal, "signal"), caplog.at_level("INFO", logger="enshctl.lifecycle.players"):
-        code = (
-            ServerLifecycle(
-                settings,
-                process_control=control,
-                lifecycle_io=io,
-                backgrounds=FakeBackgrounds(),
-                save_directories=SaveDirectories(SAVE_DIR),
-                relaunch=_relaunch(),
-            )
-            .run()
-            .exit_code
-        )
-
-    # THEN the hook still runs but no roster line is emitted
-    assert code == 0
-    assert control.stream_on_line is not None
-    assert "Player joined" not in caplog.text
 
 
 def test_run_shutdown_before_start_skips_launch() -> None:

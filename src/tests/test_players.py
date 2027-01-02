@@ -168,12 +168,12 @@ def test_warnings_survive_output_suppression(caplog: pytest.LogCaptureFixture) -
         for index in range(65):
             reporter.observe(_ADD.format(handle=f"0({index})"))
 
-    # THEN the cap warning is still emitted and no roster line is emitted
+    # THEN the cap warning is still emitted without a join line for the rejected handle
     assert "handle cap" in caplog.text
     assert "Player joined" not in caplog.text
 
 
-def test_disabled_auto_pause_does_not_log_session_policy(caplog: pytest.LogCaptureFixture) -> None:
+def test_presence_reporter_does_not_log_auto_pause_policy_messages(caplog: pytest.LogCaptureFixture) -> None:
     # GIVEN Auto Pause disabled and a malformed Session block
     tracker = PresenceTracker()
     reporter = PlayerReporter(
@@ -189,7 +189,7 @@ def test_disabled_auto_pause_does_not_log_session_policy(caplog: pytest.LogCaptu
         reporter.observe("[session]   m#1(129): up 2 (3), down 2 (3)")
         reporter.observe("[session] ----------------------------------------")
 
-    # THEN no Auto Pause policy message is emitted
+    # THEN Player Presence emits no Auto Pause policy message
     assert "Auto Pause:" not in caplog.text
     assert "session block" not in caplog.text.lower()
 
@@ -206,7 +206,7 @@ def test_summary_expires_unnamed_handle_with_warning(caplog: pytest.LogCaptureFi
     with caplog.at_level("INFO", logger="enshctl.lifecycle.players"):
         reporter.log_summary()
 
-    # THEN the expiry warning is logged, no leave line is logged, and the summary is empty
+    # THEN the expiry warning is logged without a leave line and the summary is empty
     assert "expired after 300s" in caplog.text
     assert "Player left" not in caplog.text
     assert "Players online: 0" in caplog.text

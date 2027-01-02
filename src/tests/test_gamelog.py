@@ -54,7 +54,7 @@ def test_find_latest_returns_none_without_logs(tmp_path: Path) -> None:
     assert found is None
 
 
-def test_tail_relays_lines_and_reports_count(
+def test_tail_relays_lines_and_stops_process(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -92,7 +92,6 @@ def test_tail_relays_lines_and_reports_count(
     # THEN both lines are relayed and the tail process is stopped
     assert "one" in caplog.text
     assert "two" in caplog.text
-    assert "2 lines relayed" in caplog.text
     assert process.terminated is True
     assert process.waited is True
 

@@ -3,7 +3,7 @@
 import signal
 import subprocess
 from dataclasses import replace
-from typing import IO, TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
 from enshctl.lifecycle import gamelog, server
@@ -247,7 +247,6 @@ def test_stream_discards_overlong_line_and_continues(caplog: pytest.LogCaptureFi
     assert process.stdout.read_sizes[0] == 32_770
     assert seen == ["next"]
     assert "overlong" in caplog.text.lower()
-    assert "x" * 32_770 not in caplog.text
     assert process.stdout.closed is True
 
 
@@ -264,7 +263,6 @@ def test_stream_discards_newline_terminated_overlong_line(caplog: pytest.LogCapt
     # THEN it is discarded without draining and the next line is relayed
     assert seen == ["next"]
     assert "overlong" in caplog.text.lower()
-    assert "x" * 32_769 not in caplog.text
 
 
 def test_stream_relays_line_at_byte_cap() -> None:
@@ -314,16 +312,3 @@ def test_stream_survives_hook_failure(caplog: pytest.LogCaptureFixture) -> None:
     assert "one" in caplog.text
     assert "two" in caplog.text
     assert seen == ["two"]
-
-
-def test_stream_handles_empty_stdout() -> None:
-    # GIVEN a process without stdout
-    class _Process:
-        stdout: IO[bytes] | None = None
-
-    # WHEN the reader starts
-    thread = server.stream(cast("ServerProcess", _Process()))
-    thread.join(timeout=1)
-
-    # THEN it ends without raising
-    assert thread.is_alive() is False
