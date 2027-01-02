@@ -4,29 +4,26 @@ import signal
 import subprocess
 import threading
 from dataclasses import replace
-from ipaddress import IPv4Network
-from typing import IO, TYPE_CHECKING, override
+from typing import IO, TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 from enshctl.backup_protocol import BackupRequest, Trigger
 from enshctl.config import SaveDirectories
 from enshctl.download.types import ManifestRecord
 from enshctl.lifecycle import runtime
-from enshctl.lifecycle.control import AutoPauseStatus, ControlFiles
 from enshctl.lifecycle.io import SystemLifecycleIO
-from enshctl.lifecycle.pause_gate import PauseGate
 from enshctl.lifecycle.relaunch import RelaunchCoordinator, RelaunchDependencies, RelaunchIntent, RelaunchKind
 from enshctl.lifecycle.runtime import ServerLifecycle, exit_server
 from enshctl.lifecycle.types import ExitRequest, LifecycleOutcome, ServerProcess
 from enshctl.paths import SAVE_DIR
-from enshctl.settings import AppSettings, WakeDenyList
+from enshctl.settings import AppSettings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
     import pytest
-    from enshctl.presence import PresenceGate
+    from enshctl.lifecycle.backgrounds import BackgroundContext
 
 
 class FakeProcess:
@@ -80,9 +77,6 @@ class FakeProcessControl:
         self.on_start: Callable[[], None] | None = None
         self.stream_on_line: Callable[[str], None] | None = None
         self.stream_line: str | None = None
-        self.resume_calls = 0
-        self.suspend_calls = 0
-        self.resource_gate: PauseGate | None = None
 
     def start(self) -> ServerProcess:
         self.started = True
@@ -97,21 +91,6 @@ class FakeProcessControl:
         self.events.append(("signal_game", sig))
         if self.signal_error is not None:
             raise self.signal_error
-        return True
-
-    def signal_pid(self, pid: int, sig: int) -> bool:
-        del pid, sig
-        return True
-
-    def wine_tree(self) -> None:
-        return None
-
-    def suspend_all(self) -> bool:
-        self.suspend_calls += 1
-        return True
-
-    def resume_all(self) -> bool:
-        self.resume_calls += 1
         return True
 
     def stream(
@@ -131,24 +110,6 @@ class FakeProcessControl:
         thread.start()
         return thread
 
-    def start_log_tail(self, stop_event: threading.Event) -> threading.Thread:
-        del stop_event
-        self.events.append("log_tail")
-        thread = threading.Thread(target=lambda: None)
-        thread.start()
-        return thread
-
-    def start_resource_poller(
-        self,
-        pid: int,
-        stop_event: threading.Event,
-        *,
-        pause_gate: PauseGate,
-    ) -> None:
-        del pid, stop_event
-        self.resource_gate = pause_gate
-        self.events.append("resource_poller")
-
 
 class FakePauseControl:
     def __init__(self, events: list[object]) -> None:
@@ -167,13 +128,34 @@ class FakePauseControl:
             raise self.resume_error
 
 
-class FakeAutoPause(FakePauseControl):
-    def start(self, stop_event: threading.Event) -> threading.Thread:
-        del stop_event
-        self.events.append("pause_start")
-        thread = threading.Thread(target=lambda: None)
-        thread.start()
-        return thread
+class FakeBackgrounds:
+    def __init__(
+        self,
+        *,
+        pause_control: FakePauseControl | None = None,
+        on_prepare: Callable[[], None] | None = None,
+        on_start: Callable[[BackgroundContext], None] | None = None,
+    ) -> None:
+        self._pause_control = pause_control
+        self.on_prepare = on_prepare
+        self.on_start = on_start
+        self.context: BackgroundContext | None = None
+
+    @property
+    def pause_control(self) -> FakePauseControl | None:
+        return self._pause_control
+
+    def prepare(self) -> None:
+        if self.on_prepare is not None:
+            self.on_prepare()
+
+    def start(self, context: BackgroundContext) -> None:
+        self.context = context
+        if self.on_start is not None:
+            self.on_start(context)
+
+    def join(self, timeout: float) -> None:
+        del timeout
 
 
 class FakeLifecycleIO:
@@ -184,10 +166,6 @@ class FakeLifecycleIO:
         self.write_error: Exception | None = None
         self.cleanup_error: Exception | None = None
         self.clear_error: Exception | None = None
-        self.scheduler_gate: PauseGate | None = None
-        self.request_relaunch: Callable[[RelaunchIntent], None] | None = None
-        self.active_manifest: ManifestRecord | None = None
-        self.updater_started = threading.Event()
 
     def backup_needed(self) -> bool:
         return self.backup_required
@@ -195,37 +173,6 @@ class FakeLifecycleIO:
     def run_backup(self, request: BackupRequest) -> None:
         self.backups.append(request)
         self.events.append(("backup", request))
-
-    def start_scheduler(self, stop_event: threading.Event, *, pause_gate: PauseGate) -> threading.Thread:
-        del stop_event
-        self.scheduler_gate = pause_gate
-        self.events.append("scheduler")
-        thread = threading.Thread(target=lambda: None)
-        thread.start()
-        return thread
-
-    def start_updater(
-        self,
-        presence_gate: PresenceGate,
-        *,
-        active_manifest: ManifestRecord,
-        stop_event: threading.Event,
-        request_relaunch: Callable[[RelaunchIntent], None],
-        is_paused: Callable[[], bool],
-        pause_gate: PauseGate,
-    ) -> None:
-        del presence_gate, stop_event, is_paused, pause_gate
-        self.active_manifest = active_manifest
-        self.request_relaunch = request_relaunch
-        self.events.append("updater")
-        self.updater_started.set()
-
-    def start_rollback(
-        self,
-        request_relaunch: Callable[[RelaunchIntent], None],
-        stop_event: threading.Event,
-    ) -> None:
-        del request_relaunch, stop_event
 
     def cleanup_wine(self) -> None:
         self.events.append("wine")
@@ -371,6 +318,7 @@ def test_lifecycle_shared_shutdown_aborts_before_launch() -> None:
                 _settings(backup_live=False, backup_cold=False, backup_emergency=False),
                 process_control=control,
                 lifecycle_io=io,
+                backgrounds=FakeBackgrounds(),
                 save_directories=SaveDirectories(SAVE_DIR),
                 shutdown_event=shutdown,
                 relaunch=_relaunch(),
@@ -391,6 +339,7 @@ def test_lifecycle_signal_before_launch_preserves_shutdown_backup() -> None:
     process = FakeProcess()
     control = FakeProcessControl(process, events)
     io = FakeLifecycleIO(events)
+    backgrounds = FakeBackgrounds()
     lifecycle = ServerLifecycle(
         _settings(
             backup_live=False,
@@ -400,15 +349,14 @@ def test_lifecycle_signal_before_launch_preserves_shutdown_backup() -> None:
         ),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=backgrounds,
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=_relaunch(),
     )
+    backgrounds.on_prepare = lifecycle.request_shutdown
 
     # WHEN preparation triggers the shutdown before any server launch
-    with (
-        patch.object(runtime.signal, "signal"),
-        patch.object(lifecycle, "_prepare_auto_pause", side_effect=lifecycle.request_shutdown),
-    ):
+    with patch.object(runtime.signal, "signal"):
         code = lifecycle.run().exit_code
 
     # THEN the shutdown trigger survives and the cold backup runs
@@ -420,24 +368,23 @@ def test_lifecycle_signal_before_launch_preserves_shutdown_backup() -> None:
 
 
 def test_lifecycle_starts_auto_pause_and_resumes_on_exit() -> None:
-    # GIVEN a lifecycle with Auto Pause enabled
+    # GIVEN a lifecycle with Auto Pause attached to its backgrounds
     events: list[object] = []
     process = FakeProcess(returncode=0)
     control = FakeProcessControl(process, events)
     io = FakeLifecycleIO(events)
-    pause = FakeAutoPause(events)
+    pause = FakePauseControl(events)
+    backgrounds = FakeBackgrounds(pause_control=pause, on_start=lambda _context: events.append("pause_start"))
     settings = _settings(auto_pause_enabled=True, backup_live=False, backup_cold=False, backup_emergency=False)
 
     # WHEN the lifecycle runs
-    with (
-        patch.object(runtime.signal, "signal"),
-        patch.object(runtime.ServerLifecycle, "_build_auto_pause", return_value=pause),
-    ):
+    with patch.object(runtime.signal, "signal"):
         code = (
             runtime.ServerLifecycle(
                 settings,
                 process_control=control,
                 lifecycle_io=io,
+                backgrounds=backgrounds,
                 save_directories=SaveDirectories(SAVE_DIR),
                 relaunch=_relaunch(),
             )
@@ -445,110 +392,11 @@ def test_lifecycle_starts_auto_pause_and_resumes_on_exit() -> None:
             .exit_code
         )
 
-    # THEN Auto Pause starts after the stream and stops/resumes on exit
+    # THEN backgrounds start after the stream and Auto Pause stops/resumes on exit
     assert code == 0
-    assert "pause_start" in events
+    assert events.index("stream") < events.index("pause_start")
     assert "pause_stop" in events
     assert "pause_resume" in events
-
-
-def test_lifecycle_wires_wake_deny_list_into_auto_pause(tmp_path: Path) -> None:
-    # GIVEN an Auto Pause lifecycle with a configured deny list and a recording wake factory
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    shutdown = threading.Event()
-    wake_factory = MagicMock()
-
-    def _build_wake(*_args: object, **_kwargs: object) -> MagicMock:
-        shutdown.set()
-        return MagicMock()
-
-    wake_factory.side_effect = _build_wake
-    networks = (IPv4Network("192.0.2.0/24"),)
-    settings = _settings(
-        auto_pause_enabled=True,
-        auto_pause_wake_deny_sources=WakeDenyList(configured=True, networks=networks),
-        backup_live=False,
-        backup_cold=False,
-        backup_emergency=False,
-    )
-    lifecycle = ServerLifecycle(
-        settings,
-        process_control=control,
-        lifecycle_io=io,
-        control_files=ControlFiles(tmp_path, puid=0, pgid=0),
-        save_directories=SaveDirectories(SAVE_DIR),
-        shutdown_event=shutdown,
-        wake_source_factory=wake_factory,
-        relaunch=_relaunch(),
-    )
-
-    # WHEN the lifecycle builds Auto Pause
-    with patch.object(runtime.signal, "signal"):
-        code = lifecycle.run().exit_code
-
-    # THEN the deny networks and configured flag reach the wake factory
-    assert code == 0
-    wake_factory.assert_called_once()
-    kwargs = wake_factory.call_args.kwargs
-    assert kwargs["deny_sources"] == networks
-    assert kwargs["deny_configured"] is True
-
-
-def test_lifecycle_shares_one_pause_gate(tmp_path: Path) -> None:
-    # GIVEN a lifecycle with Auto Pause and live backups enabled
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    settings = _settings(auto_pause_enabled=True, backup_live=True, backup_cold=False, backup_emergency=False)
-    captured: dict[str, object] = {}
-
-    class _CapturedAutoPause(FakeAutoPause):
-        def __init__(self, **kwargs: object) -> None:
-            captured.update(kwargs)
-            super().__init__(events)
-
-    class _CapturedReporter:
-        def __init__(self, tracker: object, settings: object, *, pause_gate: PauseGate) -> None:
-            del tracker, settings
-            captured["reporter_gate"] = pause_gate
-
-        def start(self, stop_event: threading.Event) -> None:
-            del stop_event
-
-        def observe(self, line: str) -> None:
-            del line
-
-    # WHEN the lifecycle runs
-    with (
-        patch.object(runtime.signal, "signal"),
-        patch.object(runtime, "AutoPauseController", _CapturedAutoPause),
-        patch.object(runtime, "PlayerReporter", _CapturedReporter),
-        patch.object(runtime.config, "generated_query_endpoint", return_value=None),
-    ):
-        code = (
-            ServerLifecycle(
-                settings,
-                process_control=control,
-                lifecycle_io=io,
-                save_directories=SaveDirectories(tmp_path),
-                relaunch=_relaunch(),
-            )
-            .run()
-            .exit_code
-        )
-
-    # THEN the controller, reporter, scheduler, and resource poller share one gate
-    gate = captured["pause_gate"]
-    assert code == 0
-    assert captured["saves_dir"] == tmp_path
-    assert isinstance(gate, PauseGate)
-    assert captured["reporter_gate"] is gate
-    assert control.resource_gate is gate
-    assert io.scheduler_gate is gate
 
 
 def test_system_lifecycle_io_backup_needed_uses_injected_save_dir(tmp_path: Path) -> None:
@@ -582,59 +430,6 @@ def test_system_lifecycle_io_forwards_save_dir_to_backup(tmp_path: Path) -> None
 
     # THEN the resolved Save directory crosses the subprocess seam
     mock_run.assert_called_once_with(request, saves_dir=saves)
-
-
-def test_system_lifecycle_io_forwards_save_dir_to_scheduler(tmp_path: Path) -> None:
-    # GIVEN a lifecycle IO bound to an explicit Save directory
-    settings = _settings()
-    saves = tmp_path / "saves"
-    io = SystemLifecycleIO(settings=settings, save_directories=SaveDirectories(saves))
-    stop = threading.Event()
-    gate = PauseGate()
-
-    # WHEN starting the scheduler
-    with patch("enshctl.lifecycle.io.backup.start_scheduler") as mock_start:
-        io.start_scheduler(stop, pause_gate=gate)
-
-    # THEN the resolved Save directory crosses to scheduled backups
-    mock_start.assert_called_once_with(
-        settings.backup_cron,
-        stop,
-        pause_gate=gate,
-        saves_dir=saves,
-    )
-
-
-def test_lifecycle_startup_clears_transient_auto_pause_state(tmp_path: Path) -> None:
-    # GIVEN leftover runtime state and an enabled marker
-    control_files = ControlFiles(root=tmp_path, puid=0, pgid=0)
-    control_files.set_disabled()
-    control_files.set_paused()
-    control_files.write_status(AutoPauseStatus(state="paused", updated_at=1.0, controller_pid=1))
-    control_files.write_request("resume", "token", now=1.0)
-
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    process_control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-
-    # WHEN the lifecycle starts
-    with patch.object(runtime.signal, "signal"):
-        runtime.ServerLifecycle(
-            _settings(backup_live=False, backup_cold=False, backup_emergency=False),
-            process_control=process_control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(SAVE_DIR),
-            control_files=control_files,
-            relaunch=_relaunch(),
-        ).run()
-
-    # THEN transient state is cleared, the tree is resumed, and disabled survives
-    assert process_control.resume_calls >= 1
-    assert control_files.is_disabled() is True
-    assert control_files.is_paused() is False
-    assert control_files.status_path.exists() is False
-    assert control_files.request_path.exists() is False
 
 
 def test_shutdown_exit_orders_server_backup_wine_pid() -> None:
@@ -714,6 +509,7 @@ def test_lifecycle_recovery_restart_relaunches_without_backup() -> None:
         _settings(backup_live=False, backup_cold=True, backup_emergency=True),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
@@ -742,6 +538,7 @@ def test_lifecycle_recovery_restart_stop_failure_exits_without_relaunch() -> Non
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
@@ -768,6 +565,7 @@ def test_lifecycle_scheduled_restart_relaunches_without_backup() -> None:
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
@@ -796,6 +594,7 @@ def test_lifecycle_scheduled_restart_stop_failure_exits_without_relaunch() -> No
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
@@ -811,81 +610,6 @@ def test_lifecycle_scheduled_restart_stop_failure_exits_without_relaunch() -> No
     assert "clear_pid" not in events
 
 
-def test_lifecycle_auto_restart_receives_the_rollback_gate() -> None:
-    # GIVEN rollback mode with Auto Restart enabled
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    settings = _settings(
-        auto_restart_enabled=True,
-        auto_restart_cron="@every 24h",
-        rollback_enabled=True,
-        backup_live=False,
-        backup_cold=False,
-        backup_emergency=False,
-    )
-
-    # WHEN the lifecycle runs
-    with (
-        patch.object(runtime.signal, "signal"),
-        patch.object(runtime, "start_auto_restart") as start,
-    ):
-        code = (
-            runtime.ServerLifecycle(
-                settings,
-                process_control=control,
-                lifecycle_io=io,
-                save_directories=SaveDirectories(SAVE_DIR),
-                relaunch=_relaunch(),
-            )
-            .run()
-            .exit_code
-        )
-
-    # THEN the factory is told to validate the schedule but not start a controller
-    assert code == 0
-    start.assert_called_once()
-    assert start.call_args.kwargs["rollback_active"] is True
-
-
-def test_lifecycle_starts_auto_restart_when_enabled() -> None:
-    # GIVEN Auto Restart enabled without rollback
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    settings = _settings(
-        auto_restart_enabled=True,
-        auto_restart_cron="@every 24h",
-        backup_live=False,
-        backup_cold=False,
-        backup_emergency=False,
-    )
-    lifecycle = ServerLifecycle(
-        settings,
-        process_control=control,
-        lifecycle_io=io,
-        save_directories=SaveDirectories(SAVE_DIR),
-        relaunch=_relaunch(),
-    )
-
-    # WHEN the lifecycle runs
-    with (
-        patch.object(runtime.signal, "signal"),
-        patch.object(runtime, "start_auto_restart") as start,
-    ):
-        code = lifecycle.run().exit_code
-
-    # THEN the controller is started with the lifecycle's evidence and request seam
-    assert code == 0
-    start.assert_called_once()
-    kwargs = start.call_args.kwargs
-    assert kwargs["stop_event"] is not None
-    assert kwargs["players_present"]() is False
-    assert callable(kwargs["request_relaunch"])
-
-
 def test_recovery_request_does_not_mask_a_crash() -> None:
     # GIVEN a server that exits while a recovery restart is also requested
     events: list[object] = []
@@ -897,6 +621,7 @@ def test_recovery_request_does_not_mask_a_crash() -> None:
         _settings(backup_live=False, backup_cold=False, backup_emergency=True),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
@@ -923,6 +648,7 @@ def test_scheduled_request_does_not_mask_a_crash() -> None:
         _settings(backup_live=False, backup_cold=False, backup_emergency=True),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=relaunch,
     )
@@ -950,6 +676,7 @@ def test_update_request_after_exit_relaunches_without_crash_backup() -> None:
         _settings(backup_live=False, backup_cold=False, backup_emergency=True),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=ManifestRecord("111", "05/29/2026 12:00:00"),
         relaunch=relaunch,
@@ -971,23 +698,15 @@ def test_rollback_request_wins_over_a_scheduled_request() -> None:
     process = FakeProcess(returncode=None)
     control = FakeProcessControl(process, events)
     active = ManifestRecord("111", "05/29/2026 12:00:00")
-
-    class _RollbackAtStartIO(FakeLifecycleIO):
-        @override
-        def start_rollback(
-            self,
-            request_relaunch: Callable[[RelaunchIntent], None],
-            stop_event: threading.Event,
-        ) -> None:
-            del stop_event
-            request_relaunch(RelaunchIntent(RelaunchKind.ROLLBACK))
-
-    io = _RollbackAtStartIO(events)
+    backgrounds = FakeBackgrounds(
+        on_start=lambda context: context.request_relaunch(RelaunchIntent(RelaunchKind.ROLLBACK))
+    )
     relaunch = _relaunch()
     lifecycle = ServerLifecycle(
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
-        lifecycle_io=io,
+        lifecycle_io=FakeLifecycleIO(events),
+        backgrounds=backgrounds,
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=active,
         relaunch=relaunch,
@@ -1009,35 +728,15 @@ def test_update_request_wins_over_a_scheduled_request() -> None:
     control = FakeProcessControl(process, events)
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     target = ManifestRecord("222", "05/29/2026 13:00:00")
-
-    class _UpdateAtStartIO(FakeLifecycleIO):
-        @override
-        def start_updater(
-            self,
-            presence_gate: PresenceGate,
-            *,
-            active_manifest: ManifestRecord,
-            stop_event: threading.Event,
-            request_relaunch: Callable[[RelaunchIntent], None],
-            is_paused: Callable[[], bool],
-            pause_gate: PauseGate,
-        ) -> None:
-            super().start_updater(
-                presence_gate,
-                active_manifest=active_manifest,
-                stop_event=stop_event,
-                request_relaunch=request_relaunch,
-                is_paused=is_paused,
-                pause_gate=pause_gate,
-            )
-            request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
-
-    io = _UpdateAtStartIO(events)
+    backgrounds = FakeBackgrounds(
+        on_start=lambda context: context.request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
+    )
     relaunch = _relaunch()
     lifecycle = ServerLifecycle(
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
-        lifecycle_io=io,
+        lifecycle_io=FakeLifecycleIO(events),
+        backgrounds=backgrounds,
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=active,
         relaunch=relaunch,
@@ -1060,34 +759,15 @@ def test_update_request_wins_over_a_rollback_request() -> None:
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     target = ManifestRecord("222", "05/29/2026 13:00:00")
 
-    class _UpdateAndRollbackAtStartIO(FakeLifecycleIO):
-        @override
-        def start_updater(
-            self,
-            presence_gate: PresenceGate,
-            *,
-            active_manifest: ManifestRecord,
-            stop_event: threading.Event,
-            request_relaunch: Callable[[RelaunchIntent], None],
-            is_paused: Callable[[], bool],
-            pause_gate: PauseGate,
-        ) -> None:
-            super().start_updater(
-                presence_gate,
-                active_manifest=active_manifest,
-                stop_event=stop_event,
-                request_relaunch=request_relaunch,
-                is_paused=is_paused,
-                pause_gate=pause_gate,
-            )
-            request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
-            request_relaunch(RelaunchIntent(RelaunchKind.ROLLBACK))
+    def _request_update_and_rollback(context: BackgroundContext) -> None:
+        context.request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
+        context.request_relaunch(RelaunchIntent(RelaunchKind.ROLLBACK))
 
-    io = _UpdateAndRollbackAtStartIO(events)
     lifecycle = ServerLifecycle(
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
-        lifecycle_io=io,
+        lifecycle_io=FakeLifecycleIO(events),
+        backgrounds=FakeBackgrounds(on_start=_request_update_and_rollback),
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=active,
         relaunch=_relaunch(),
@@ -1114,6 +794,7 @@ def test_lifecycle_update_restart_uses_latest_pending_manifest() -> None:
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=ManifestRecord("111", "05/29/2026 12:00:00"),
         relaunch=relaunch,
@@ -1144,6 +825,7 @@ def test_shutdown_wins_over_a_queued_update_request() -> None:
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=ManifestRecord("111", "05/29/2026 12:00:00"),
         relaunch=relaunch,
@@ -1171,10 +853,13 @@ def test_lifecycle_update_restart_uses_pending_manifest() -> None:
     io = FakeLifecycleIO(events)
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     target = ManifestRecord("222", "05/29/2026 13:00:00")
+    started = threading.Event()
+    backgrounds = FakeBackgrounds(on_start=lambda _context: started.set())
     lifecycle = ServerLifecycle(
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=backgrounds,
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=active,
         relaunch=_relaunch(),
@@ -1185,16 +870,16 @@ def test_lifecycle_update_restart_uses_pending_manifest() -> None:
     with patch.object(runtime.signal, "signal"):
         thread = threading.Thread(target=lambda: outcomes.append(lifecycle.run()))
         thread.start()
-        assert io.updater_started.wait(timeout=1)
-        assert io.active_manifest == active
-        assert io.request_relaunch is not None
-        io.request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
+        assert started.wait(timeout=1)
+        assert backgrounds.context is not None
+        assert backgrounds.context.active_manifest == active
+        request_relaunch = backgrounds.context.request_relaunch
+        request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=target))
         thread.join(timeout=2)
 
     # THEN the lifecycle exits with the update trigger and exposes the target
     assert not thread.is_alive()
     assert outcomes == [LifecycleOutcome(0, RelaunchIntent(RelaunchKind.UPDATE, manifest=target))]
-    assert "updater" in events
 
 
 def test_lifecycle_update_restart_stop_failure_exits_without_relaunch() -> None:
@@ -1203,10 +888,13 @@ def test_lifecycle_update_restart_stop_failure_exits_without_relaunch() -> None:
     process = FakeProcess(stuck=True)
     control = FakeProcessControl(process, events)
     io = FakeLifecycleIO(events)
+    started = threading.Event()
+    backgrounds = FakeBackgrounds(on_start=lambda _context: started.set())
     lifecycle = ServerLifecycle(
         _settings(backup_live=False, backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=backgrounds,
         save_directories=SaveDirectories(SAVE_DIR),
         active_manifest=ManifestRecord("111", "05/29/2026 12:00:00"),
         relaunch=_relaunch(),
@@ -1217,9 +905,11 @@ def test_lifecycle_update_restart_stop_failure_exits_without_relaunch() -> None:
     with patch.object(runtime.signal, "signal"):
         thread = threading.Thread(target=lambda: outcomes.append(lifecycle.run()))
         thread.start()
-        assert io.updater_started.wait(timeout=1)
-        assert io.request_relaunch is not None
-        io.request_relaunch(RelaunchIntent(RelaunchKind.UPDATE, manifest=ManifestRecord("222", "05/29/2026 13:00:00")))
+        assert started.wait(timeout=1)
+        assert backgrounds.context is not None
+        backgrounds.context.request_relaunch(
+            RelaunchIntent(RelaunchKind.UPDATE, manifest=ManifestRecord("222", "05/29/2026 13:00:00"))
+        )
         thread.join(timeout=2)
 
     # THEN the lifecycle exits non-zero and does not expose a relaunch target
@@ -1413,6 +1103,7 @@ def test_run_returns_crash_code() -> None:
                 settings,
                 process_control=control,
                 lifecycle_io=io,
+                backgrounds=FakeBackgrounds(),
                 save_directories=SaveDirectories(SAVE_DIR),
                 relaunch=_relaunch(),
             )
@@ -1425,50 +1116,6 @@ def test_run_returns_crash_code() -> None:
     assert io.backups == [BackupRequest.for_trigger(Trigger.CRASH)]
     assert ("write_pid", process.pid) in events
     assert events[-1] == "clear_pid"
-
-
-def test_run_starts_scheduler_when_live_enabled() -> None:
-    # GIVEN live backups enabled
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    settings = _settings(backup_live=True, backup_cold=False, backup_emergency=False)
-
-    # WHEN the lifecycle runs
-    with patch.object(runtime.signal, "signal"):
-        ServerLifecycle(
-            settings,
-            process_control=control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(SAVE_DIR),
-            relaunch=_relaunch(),
-        ).run()
-
-    # THEN the scheduler starts
-    assert "scheduler" in events
-
-
-def test_run_skips_scheduler_when_live_disabled() -> None:
-    # GIVEN live backups disabled
-    events: list[object] = []
-    process = FakeProcess(returncode=0)
-    control = FakeProcessControl(process, events)
-    io = FakeLifecycleIO(events)
-    settings = _settings(backup_live=False, backup_cold=False, backup_emergency=False)
-
-    # WHEN the lifecycle runs
-    with patch.object(runtime.signal, "signal"):
-        ServerLifecycle(
-            settings,
-            process_control=control,
-            lifecycle_io=io,
-            save_directories=SaveDirectories(SAVE_DIR),
-            relaunch=_relaunch(),
-        ).run()
-
-    # THEN no scheduler starts
-    assert "scheduler" not in events
 
 
 def test_run_wires_player_hook_and_logs_join(caplog: pytest.LogCaptureFixture) -> None:
@@ -1493,6 +1140,7 @@ def test_run_wires_player_hook_and_logs_join(caplog: pytest.LogCaptureFixture) -
                 settings,
                 process_control=control,
                 lifecycle_io=io,
+                backgrounds=FakeBackgrounds(),
                 save_directories=SaveDirectories(SAVE_DIR),
                 relaunch=_relaunch(),
             )
@@ -1528,6 +1176,7 @@ def test_run_suppresses_player_lines_when_output_disabled(caplog: pytest.LogCapt
                 settings,
                 process_control=control,
                 lifecycle_io=io,
+                backgrounds=FakeBackgrounds(),
                 save_directories=SaveDirectories(SAVE_DIR),
                 relaunch=_relaunch(),
             )
@@ -1551,6 +1200,7 @@ def test_run_shutdown_before_start_skips_launch() -> None:
         _settings(backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=_relaunch(),
     )
@@ -1589,6 +1239,7 @@ def test_signal_handler_records_without_side_effects() -> None:
         _settings(backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=_relaunch(),
     )
@@ -1600,7 +1251,6 @@ def test_signal_handler_records_without_side_effects() -> None:
     # THEN the handler only recorded the request; the main thread ran the exit
     assert code == 0
     assert ("write_pid", process.pid) in events
-    assert "scheduler" not in events
     assert events[-1] == "clear_pid"
 
 
@@ -1614,6 +1264,7 @@ def test_repeated_shutdown_request_is_ignored() -> None:
         _settings(backup_cold=False, backup_emergency=False),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=_relaunch(),
     )
@@ -1645,6 +1296,7 @@ def test_run_cleans_up_when_pid_write_fails() -> None:
                 _settings(backup_cold=False, backup_emergency=False),
                 process_control=control,
                 lifecycle_io=io,
+                backgrounds=FakeBackgrounds(),
                 save_directories=SaveDirectories(SAVE_DIR),
                 relaunch=_relaunch(),
             )
@@ -1674,6 +1326,7 @@ def test_run_cleans_up_when_streaming_fails() -> None:
                 _settings(backup_cold=False, backup_emergency=False),
                 process_control=control,
                 lifecycle_io=io,
+                backgrounds=FakeBackgrounds(),
                 save_directories=SaveDirectories(SAVE_DIR),
                 relaunch=_relaunch(),
             )
@@ -1701,6 +1354,7 @@ def test_run_launch_failure_skips_backup() -> None:
                 _settings(backup_cold=False, backup_emergency=True),
                 process_control=control,
                 lifecycle_io=io,
+                backgrounds=FakeBackgrounds(),
                 save_directories=SaveDirectories(SAVE_DIR),
                 relaunch=_relaunch(),
             )
@@ -1724,6 +1378,7 @@ def test_shutdown_signal_during_exit_preserves_request() -> None:
         _settings(backup_cold=False, backup_emergency=True),
         process_control=control,
         lifecycle_io=io,
+        backgrounds=FakeBackgrounds(),
         save_directories=SaveDirectories(SAVE_DIR),
         relaunch=_relaunch(),
     )

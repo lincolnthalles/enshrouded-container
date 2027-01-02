@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from enshctl.commands import start as start_cmd
 from enshctl.config import SaveDirectories
 from enshctl.download.types import InstallError, ManifestRecord
+from enshctl.lifecycle import composition
 from enshctl.lifecycle.relaunch import RelaunchIntent, RelaunchKind
 from enshctl.lifecycle.types import LifecycleOutcome
 from enshctl.paths import GAME_TREE_DIR, SAVE_DIR
@@ -36,10 +37,14 @@ def _seams(
     *,
     cleanup_prune: MagicMock | None = None,
     activate_manifest: MagicMock | None = None,
-) -> start_cmd.StartupSeams:
-    return start_cmd.StartupSeams(
-        stage=stage,
+    host_setup: MagicMock | None = None,
+    runtime_setup: MagicMock | None = None,
+) -> composition.StartupSeams:
+    return composition.StartupSeams(
+        host_setup=host_setup or MagicMock(),
         cleanup_prune=cleanup_prune or MagicMock(),
+        runtime_setup=runtime_setup or MagicMock(),
+        stage=stage,
         activate_manifest=activate_manifest or MagicMock(return_value=None),
         build_lifecycle=build_lifecycle,
     )
@@ -51,18 +56,46 @@ def test_start_rejects_game_tree_overlapping_backup_dir() -> None:
     stage = MagicMock()
     build_lifecycle = MagicMock()
 
+    # WHEN the start command runs with the production host setup
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories") as mock_setup,
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
+        patch.object(composition, "_setup_timezone") as mock_timezone,
+        patch.object(composition, "_setup_directories") as mock_directories,
+        patch.object(composition, "_setup_x11_socket") as mock_x11,
+        patch.object(composition, "ensure_prefix") as mock_prefix,
     ):
-        # WHEN the start command runs
-        code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
+        code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle, host_setup=composition.prepare_host))
 
     # THEN the overlap is rejected before any setup I/O or staging
     assert code == 1
-    mock_setup.assert_not_called()
+    mock_timezone.assert_not_called()
+    mock_directories.assert_not_called()
+    mock_x11.assert_not_called()
+    mock_prefix.assert_not_called()
+    stage.assert_not_called()
+    build_lifecycle.assert_not_called()
+
+
+def test_run_returns_one_on_host_setup_error() -> None:
+    # GIVEN host preparation that fails
+    settings = AppSettings()
+    stage = MagicMock()
+    build_lifecycle = MagicMock()
+    cleanup_prune = MagicMock()
+
+    # WHEN the start command runs
+    code = start_cmd.run(
+        settings,
+        seams=_seams(
+            stage,
+            build_lifecycle,
+            cleanup_prune=cleanup_prune,
+            host_setup=MagicMock(side_effect=OSError("host failed")),
+        ),
+    )
+
+    # THEN it returns 1 before cleanup or staging
+    assert code == 1
+    cleanup_prune.assert_not_called()
     stage.assert_not_called()
     build_lifecycle.assert_not_called()
 
@@ -73,14 +106,8 @@ def test_run_returns_one_on_install_error() -> None:
     stage = MagicMock(side_effect=InstallError("install failed"))
     build_lifecycle = MagicMock()
 
-    with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-    ):
-        # WHEN the start command runs
-        code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
+    # WHEN the start command runs
+    code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
 
     # THEN it returns 1 without entering the lifecycle
     assert code == 1
@@ -98,11 +125,7 @@ def test_run_returns_lifecycle_code() -> None:
     build_lifecycle = MagicMock(return_value=lifecycle)
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
@@ -124,19 +147,17 @@ def test_start_runs_cleanup_then_stage_then_activation() -> None:
     manager.stage.return_value = _prepared(manifest)
     manager.build_lifecycle.return_value = lifecycle
     manager.activate_manifest.return_value = None
-    seams = start_cmd.StartupSeams(
-        stage=manager.stage,
+    seams = composition.StartupSeams(
+        host_setup=manager.host_setup,
         cleanup_prune=manager.cleanup_prune,
+        runtime_setup=manager.runtime_setup,
+        stage=manager.stage,
         activate_manifest=manager.activate_manifest,
         build_lifecycle=manager.build_lifecycle,
     )
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(settings, seams=seams)
@@ -144,7 +165,13 @@ def test_start_runs_cleanup_then_stage_then_activation() -> None:
     # THEN cleanup precedes staging, and activation records the staged Manifest
     assert code == 0
     names = [call[0] for call in manager.method_calls]
-    assert names.index("cleanup_prune") < names.index("stage") < names.index("activate_manifest")
+    assert (
+        names.index("host_setup")
+        < names.index("cleanup_prune")
+        < names.index("runtime_setup")
+        < names.index("stage")
+        < names.index("activate_manifest")
+    )
     manager.cleanup_prune.assert_called_once_with()
     manager.activate_manifest.assert_called_once()
     args, kwargs = manager.activate_manifest.call_args
@@ -167,11 +194,7 @@ def test_start_relaunches_with_pending_manifest() -> None:
     build_lifecycle = MagicMock(side_effect=[first, second])
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
@@ -200,11 +223,7 @@ def test_start_relaunches_after_recovery_without_staging() -> None:
     activate_manifest = MagicMock(return_value=None)
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(
@@ -233,11 +252,7 @@ def test_start_relaunches_after_scheduled_restart_without_staging() -> None:
     activate_manifest = MagicMock(return_value=None)
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(
@@ -263,11 +278,7 @@ def test_start_does_not_relaunch_after_recovery_stop_failure() -> None:
     build_lifecycle = MagicMock(return_value=lifecycle)
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
@@ -288,11 +299,7 @@ def test_start_does_not_relaunch_after_scheduled_stop_failure() -> None:
     build_lifecycle = MagicMock(return_value=lifecycle)
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
@@ -327,11 +334,7 @@ def test_start_aborts_recovery_relaunch_after_shutdown() -> None:
     build_lifecycle.side_effect = _build
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
@@ -353,11 +356,7 @@ def test_start_returns_one_when_update_relaunch_fails() -> None:
     build_lifecycle = MagicMock(return_value=first)
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         # WHEN the start command runs
         code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
@@ -377,12 +376,8 @@ def test_start_warns_on_mods_when_auto_update_is_active(caplog: pytest.LogCaptur
     build_lifecycle = MagicMock(return_value=lifecycle)
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=(Path("mod.dll"),)),
-        caplog.at_level("WARNING", logger="enshctl.commands.start"),
+        patch.object(composition.mods, "mod_files", return_value=(Path("mod.dll"),)),
+        caplog.at_level("WARNING", logger="enshctl.lifecycle.composition"),
     ):
         # WHEN the start command runs
         start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
@@ -401,12 +396,8 @@ def test_start_skips_mod_warning_when_auto_update_is_inactive(caplog: pytest.Log
     build_lifecycle = MagicMock(return_value=lifecycle)
 
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=(Path("mod.dll"),)),
-        caplog.at_level("WARNING", logger="enshctl.commands.start"),
+        patch.object(composition.mods, "mod_files", return_value=(Path("mod.dll"),)),
+        caplog.at_level("WARNING", logger="enshctl.lifecycle.composition"),
     ):
         # WHEN the start command runs
         start_cmd.run(settings, seams=_seams(stage, build_lifecycle))

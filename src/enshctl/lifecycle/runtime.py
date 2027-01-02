@@ -7,28 +7,21 @@ import threading
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from enshctl import config
 from enshctl.backup_protocol import BackupRequest, Trigger
-from enshctl.lifecycle.a2s import A2SProbe, UdpA2STransport
-from enshctl.lifecycle.auto_restart import start_auto_restart
-from enshctl.lifecycle.autopause import AutoPauseController
-from enshctl.lifecycle.control import ControlFiles
-from enshctl.lifecycle.io import LifecycleIO, ProcessControl, SystemLifecycleIO, SystemProcessControl
+from enshctl.lifecycle.backgrounds import BackgroundContext, LifecycleBackgrounds
 from enshctl.lifecycle.pause_gate import PauseGate
 from enshctl.lifecycle.players import PlayerReporter
 from enshctl.lifecycle.rollback import is_rollback_active
 from enshctl.lifecycle.types import ExitRequest, LifecycleOutcome, PauseControl, ServerProcess
-from enshctl.lifecycle.wake import build_wake_source
-from enshctl.paths import AUTOPAUSE_DIR
-from enshctl.presence import PresenceGate, PresenceIntent, PresenceTracker
+from enshctl.presence import PresenceGate, PresenceTracker
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from enshctl.config import SaveDirectories
     from enshctl.download.types import ManifestRecord
+    from enshctl.lifecycle.io import LifecycleIO, ProcessControl
     from enshctl.lifecycle.relaunch import RelaunchCoordinator, RelaunchIntent
-    from enshctl.lifecycle.wake import WakeSource
     from enshctl.settings import AppSettings
 
 logger = logging.getLogger(__name__)
@@ -146,29 +139,20 @@ class ServerLifecycle:
         settings: AppSettings,
         *,
         relaunch: RelaunchCoordinator,
+        process_control: ProcessControl,
+        lifecycle_io: LifecycleIO,
+        backgrounds: LifecycleBackgrounds,
         save_directories: SaveDirectories,
-        process_control: ProcessControl | None = None,
-        lifecycle_io: LifecycleIO | None = None,
-        control_files: ControlFiles | None = None,
         active_manifest: ManifestRecord | None = None,
         shutdown_event: threading.Event | None = None,
-        wake_source_factory: Callable[..., WakeSource] = build_wake_source,
     ) -> None:
         self._settings = settings
         self._save_directories = save_directories
         self._relaunch = relaunch
-        self._process_control: ProcessControl = process_control or SystemProcessControl(settings)
-        self._lifecycle_io: LifecycleIO = lifecycle_io or SystemLifecycleIO(
-            settings=settings,
-            save_directories=save_directories,
-        )
-        self._control_files = control_files or ControlFiles(
-            AUTOPAUSE_DIR,
-            puid=settings.puid,
-            pgid=settings.pgid,
-        )
+        self._process_control = process_control
+        self._lifecycle_io = lifecycle_io
+        self._backgrounds = backgrounds
         self._active_manifest = active_manifest
-        self._wake_source_factory = wake_source_factory
         self._request: ExitRequest | None = None
         self._stop_event = threading.Event()
         self._shutdown_event = shutdown_event if shutdown_event is not None else threading.Event()
@@ -177,9 +161,7 @@ class ServerLifecycle:
         self._pause_gate = PauseGate()
         self._shutdown_requested = False
         self._stream_thread: threading.Thread | None = None
-        self._log_thread: threading.Thread | None = None
         self._reporter_thread: threading.Thread | None = None
-        self._pause_control: AutoPauseController | None = None
         self._presence: PresenceTracker | None = None
         self._reporter: PlayerReporter | None = None
         self._pid_written = False
@@ -202,7 +184,7 @@ class ServerLifecycle:
         self._install_signal_handlers()
         process_handle: ServerProcess | None = None
         try:
-            self._prepare_auto_pause()
+            self._backgrounds.prepare()
             if self._shutdown_event.is_set():
                 if self._request is None:
                     self._request = ExitRequest(None, 0)
@@ -219,39 +201,18 @@ class ServerLifecycle:
             self._reporter_thread = self._reporter.start(self._stop_event)
             self._stream_thread = self._process_control.stream(process_handle, on_line=self._reporter.observe)
             presence_gate = PresenceGate(self._presence.snapshot, stream_healthy=self._stream_thread.is_alive)
-            if self._settings.auto_pause_enabled:
-                self._pause_control = self._build_auto_pause(self._stream_thread, self._presence, presence_gate)
-                self._pause_control.start(self._stop_event)
-            if self._settings.backup_live and not is_rollback_active(self._settings):
-                self._lifecycle_io.start_scheduler(self._stop_event, pause_gate=self._pause_gate)
-            elif is_rollback_active(self._settings):
-                logger.info("Live backups disabled while auto rollback is active")
-            else:
-                logger.info("Live backups disabled")
-            if self._active_manifest is not None:
-                self._lifecycle_io.start_updater(
-                    presence_gate,
-                    active_manifest=self._active_manifest,
-                    stop_event=self._stop_event,
-                    request_relaunch=self._relaunch.request,
-                    is_paused=self._control_files.is_paused,
+            self._backgrounds.start(
+                BackgroundContext(
+                    process_pid=process_handle.pid,
+                    stream_healthy=self._stream_thread.is_alive,
+                    tracker=self._presence,
+                    presence_gate=presence_gate,
                     pause_gate=self._pause_gate,
-                )
-            self._lifecycle_io.start_rollback(self._relaunch.request, self._stop_event)
-            if self._settings.auto_restart_enabled:
-                start_auto_restart(
-                    self._settings,
-                    stop_event=self._stop_event,
-                    players_present=lambda: not presence_gate.evaluate(PresenceIntent.RESTART).is_allowed,
+                    save_directories=self._save_directories,
+                    active_manifest=self._active_manifest,
                     request_relaunch=self._relaunch.request,
-                    rollback_active=is_rollback_active(self._settings),
+                    stop_event=self._stop_event,
                 )
-            if self._settings.log_tail:
-                self._log_thread = self._process_control.start_log_tail(self._stop_event)
-            self._process_control.start_resource_poller(
-                process_handle.pid,
-                self._stop_event,
-                pause_gate=self._pause_gate,
             )
             self._wait_for_exit(process_handle)
         except Exception:
@@ -262,44 +223,6 @@ class ServerLifecycle:
             )
             return self._finish(process_handle)
         return self._finish(process_handle)
-
-    def _prepare_auto_pause(self) -> None:
-        try:
-            if not self._process_control.resume_all():
-                logger.warning("Auto Pause startup resume could not verify a clean Wine tree")
-        except Exception:
-            logger.exception("Auto Pause startup resume failed")
-        self._control_files.clear_runtime()
-
-    def _build_auto_pause(
-        self,
-        stream_thread: threading.Thread,
-        tracker: PresenceTracker,
-        presence_gate: PresenceGate,
-    ) -> AutoPauseController:
-        endpoint = config.generated_query_endpoint()
-        saves_dir = self._save_directories.saves_dir
-        a2s = A2SProbe(UdpA2STransport(endpoint)) if endpoint is not None else None
-        deny_list = self._settings.auto_pause_wake_deny_sources
-        wake_source = self._wake_source_factory(
-            endpoint,
-            deny_sources=deny_list.networks,
-            deny_configured=deny_list.configured,
-        )
-        return AutoPauseController(
-            settings=self._settings,
-            tracker=tracker,
-            presence_gate=presence_gate,
-            process_control=self._process_control,
-            control_files=self._control_files,
-            saves_dir=saves_dir,
-            query_endpoint=endpoint,
-            a2s=a2s,
-            wake_source=wake_source,
-            pause_gate=self._pause_gate,
-            stream_healthy=stream_thread.is_alive,
-            request_relaunch=self._relaunch.request,
-        )
 
     def _install_signal_handlers(self) -> None:
         signal.signal(signal.SIGTERM, self._handle_signal)
@@ -347,13 +270,12 @@ class ServerLifecycle:
             stop_event=self._stop_event,
             process_control=self._process_control,
             lifecycle_io=self._lifecycle_io,
-            pause_control=self._pause_control,
+            pause_control=self._backgrounds.pause_control,
             clear_pid=self._pid_written,
         )
         if self._stream_thread is not None:
             self._stream_thread.join(timeout=5)
-        if self._log_thread is not None:
-            self._log_thread.join(timeout=5)
+        self._backgrounds.join(timeout=5)
         if self._reporter_thread is not None:
             self._reporter_thread.join(timeout=5)
         relaunch = self._relaunch_intent
