@@ -273,30 +273,26 @@ def test_zero_grace_restarts_immediately_with_players() -> None:
     assert harness.requests == 1
 
 
-def test_shutdown_before_the_due_time_does_not_request() -> None:
-    # GIVEN a controller whose stop event is already set
-    harness = _Harness()
-    harness.stop_event.set()
-    controller = _controller(harness, expression="@every 10s")
+@pytest.mark.parametrize(
+    ("stop_immediately", "players", "max_delay"),
+    [
+        (True, False, 3600),
+        (False, True, 60),
+    ],
+)
+def test_shutdown_cancels_pending_restart(stop_immediately: bool, players: bool, max_delay: int) -> None:
+    # GIVEN a controller stopped before the due time or during the grace window
+    harness = _Harness(players=players)
+    if stop_immediately:
+        harness.stop_event.set()
+    else:
 
-    # WHEN the controller runs
-    thread = controller.start(harness.stop_event)
-    thread.join(timeout=1)
+        def _shutdown(state: _Harness) -> None:
+            if state.monotonic >= 12:
+                state.stop_event.set()
 
-    # THEN no restart is requested
-    assert harness.requests == 0
-
-
-def test_shutdown_during_the_grace_window_does_not_request() -> None:
-    # GIVEN a due restart waiting for players and a shutdown during the wait
-    harness = _Harness(players=True)
-    controller = _controller(harness, expression="@every 10s", max_delay=60)
-
-    def _shutdown(state: _Harness) -> None:
-        if state.monotonic >= 12:
-            state.stop_event.set()
-
-    harness.on_wait = _shutdown
+        harness.on_wait = _shutdown
+    controller = _controller(harness, expression="@every 10s", max_delay=max_delay)
 
     # WHEN the controller runs
     thread = controller.start(harness.stop_event)
