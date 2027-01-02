@@ -12,6 +12,9 @@ from enshctl.backup.format import ArchiveError, BackupFormat
 from enshctl.utils import human_size
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from datetime import datetime
+
     from enshctl.backup.category import Category
     from enshctl.disk_space import SpaceGuard
     from enshctl.settings import AppSettings
@@ -88,6 +91,7 @@ def create_backup(
     plan: BackupPlan,
     *,
     space: SpaceGuard,
+    clock: Callable[[], datetime] | None = None,
 ) -> Path | None:
     try:
         saves_dir = plan.saves_dir.resolve(strict=False)
@@ -115,7 +119,7 @@ def create_backup(
         )
 
     backup_dir.mkdir(parents=True, exist_ok=True)
-    name = BackupName.now(category, plan.fmt)
+    name = BackupName.now(category, plan.fmt, clock=clock)
     output_path = backup_dir / name.to_filename()
 
     is_complete = False

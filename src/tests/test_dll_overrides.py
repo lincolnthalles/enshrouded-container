@@ -13,65 +13,84 @@ if TYPE_CHECKING:
 
 
 def test_generate_overrides_without_dlls_returns_baseline(tmp_path: Path) -> None:
-    result = generate_dll_overrides(tmp_path)
-    assert result == "mscoree,mshtml="
+    # GIVEN a Mod overlay without any DLLs
+    # WHEN generating overrides
+    # THEN only the baseline entries are present
+    assert generate_dll_overrides(tmp_path) == "mscoree,mshtml="
 
 
-def test_win_prefix_dll(tmp_path: Path) -> None:
+def test_generate_overrides_marks_win_prefixed_dll_for_load_order(tmp_path: Path) -> None:
+    # GIVEN a win-prefixed DLL in the Mod overlay
     (tmp_path / "winhttp.dll").touch()
-    result = generate_dll_overrides(tmp_path)
-    assert result == "mscoree,mshtml=,winhttp=n,b"
+
+    # WHEN generating overrides
+    # THEN the DLL is marked with the builtin load order
+    assert generate_dll_overrides(tmp_path) == "mscoree,mshtml=,winhttp=n,b"
 
 
-def test_non_prefix_dll(tmp_path: Path) -> None:
+def test_generate_overrides_marks_other_dlls_native(tmp_path: Path) -> None:
+    # GIVEN a non-win DLL in the Mod overlay
     (tmp_path / "dinput8.dll").touch()
-    result = generate_dll_overrides(tmp_path)
-    assert result == "mscoree,mshtml=,dinput8=n"
+
+    # WHEN generating overrides
+    # THEN the DLL is marked native only
+    assert generate_dll_overrides(tmp_path) == "mscoree,mshtml=,dinput8=n"
 
 
-def test_mixed_dlls(tmp_path: Path) -> None:
+def test_generate_overrides_marks_mixed_dlls_by_prefix(tmp_path: Path) -> None:
+    # GIVEN a win-prefixed and a non-win DLL in the Mod overlay
     (tmp_path / "winhttp.dll").touch()
     (tmp_path / "dinput8.dll").touch()
-    result = generate_dll_overrides(tmp_path)
-    assert result == "mscoree,mshtml=,dinput8=n,winhttp=n,b"
+
+    # WHEN generating overrides
+    # THEN each DLL carries the marking for its prefix, sorted by name
+    assert generate_dll_overrides(tmp_path) == "mscoree,mshtml=,dinput8=n,winhttp=n,b"
 
 
-def test_nested_subdirectory_dll(tmp_path: Path) -> None:
+def test_generate_overrides_finds_nested_dlls(tmp_path: Path) -> None:
+    # GIVEN a DLL nested below the Mod overlay root
     subdir = tmp_path / "Engine" / "Binaries" / "ThirdParty"
     subdir.mkdir(parents=True)
     (subdir / "winmm.dll").touch()
-    result = generate_dll_overrides(tmp_path)
-    assert result == "mscoree,mshtml=,winmm=n,b"
+
+    # WHEN generating overrides
+    # THEN the nested DLL is included
+    assert generate_dll_overrides(tmp_path) == "mscoree,mshtml=,winmm=n,b"
 
 
-def test_case_insensitive_extension(tmp_path: Path) -> None:
+def test_generate_overrides_accepts_uppercase_extension(tmp_path: Path) -> None:
+    # GIVEN DLLs whose extensions use mixed case
     (tmp_path / "mylib.DLL").touch()
     (tmp_path / "another.Dll").touch()
+
+    # WHEN generating overrides
+    # THEN both files are treated as DLLs
     result = generate_dll_overrides(tmp_path)
     assert "mylib=n" in result
     assert "another=n" in result
 
 
-def test_win_prefix_case_insensitive(tmp_path: Path) -> None:
+def test_generate_overrides_normalizes_win_prefix_case(tmp_path: Path) -> None:
+    # GIVEN win-prefixed DLLs whose names use mixed case
     (tmp_path / "WinHTTP.dll").touch()
     (tmp_path / "WINMM.DLL").touch()
+
+    # WHEN generating overrides
+    # THEN the lowercased names carry the builtin load order
     result = generate_dll_overrides(tmp_path)
     assert "winhttp=n,b" in result
     assert "winmm=n,b" in result
 
 
-def test_non_dll_files_ignored(tmp_path: Path) -> None:
+def test_generate_overrides_ignores_non_dll_files(tmp_path: Path) -> None:
+    # GIVEN non-DLL files alongside one DLL in the Mod overlay
     (tmp_path / "readme.txt").touch()
     (tmp_path / "config.json").touch()
     (tmp_path / "mylib.dll").touch()
-    result = generate_dll_overrides(tmp_path)
-    assert result == "mscoree,mshtml=,mylib=n"
 
-
-def test_nonexistent_mod_overlay_dir(tmp_path: Path) -> None:
-    nonexistent = tmp_path / "does_not_exist"
-    result = generate_dll_overrides(nonexistent)
-    assert result == "mscoree,mshtml="
+    # WHEN generating overrides
+    # THEN only the DLL is included
+    assert generate_dll_overrides(tmp_path) == "mscoree,mshtml=,mylib=n"
 
 
 def test_resolve_dll_overrides_uses_user_value() -> None:

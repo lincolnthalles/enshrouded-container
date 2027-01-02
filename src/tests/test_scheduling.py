@@ -1,9 +1,10 @@
 """Tests for restart schedule parsing and next-trigger timing."""
 
+import time
 from datetime import UTC, datetime
 
 import pytest
-from enshctl.scheduling import EverySchedule, format_next_run, parse_schedule
+from enshctl.scheduling import EverySchedule, format_next_run, parse_cron, parse_schedule
 
 
 def _at(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> datetime:
@@ -135,6 +136,29 @@ def test_invalid_schedules_are_rejected(expression: str) -> None:
     # THEN it is rejected before any restart is scheduled
     with pytest.raises(ValueError, match="AUTO_RESTART_CRON"):
         _ = parse_schedule(expression)
+
+
+def test_parse_cron_aligns_to_clock_boundary() -> None:
+    # GIVEN a fixed local clock at 14:37:00
+    fixed = time.struct_time((2026, 5, 30, 14, 37, 0, 4, 150, 0))
+
+    # WHEN parsing a */5 legacy cron schedule
+    # THEN the next boundary is three minutes away
+    assert parse_cron("*/5 * * * *", now=fixed) == 180.0
+
+
+def test_parse_cron_invalid_expression() -> None:
+    # GIVEN a malformed cron expression
+    # WHEN parsing
+    # THEN no interval resolves, so callers apply their default schedule
+    assert parse_cron("not a cron") is None
+
+
+def test_parse_cron_uses_the_caller_fallback_for_unsupported_minutes() -> None:
+    # GIVEN an unsupported minute field and an Auto Update fallback
+    # WHEN parsing
+    # THEN the caller fallback applies
+    assert parse_cron("*/0 * * * *", fallback=3600.0) == 3600.0
 
 
 def test_format_next_run_counts_down() -> None:

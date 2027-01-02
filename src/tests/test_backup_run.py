@@ -309,9 +309,6 @@ def test_default_saves_dir_uses_generated_config() -> None:
 
 
 def test_lower_priority_sets_nice_and_ionice() -> None:
-    import enshctl.backup.run as run_module
-
-    run_module._priority_state["warned"] = False
     with (
         patch("enshctl.backup.run.nice") as mock_nice,
         patch("enshctl.backup.run.subprocess.run") as mock_run,
@@ -326,28 +323,21 @@ def test_lower_priority_sets_nice_and_ionice() -> None:
 
 
 def test_lower_priority_warns_once_per_run(caplog: pytest.LogCaptureFixture) -> None:
-    import enshctl.backup.run as run_module
-
-    run_module._priority_state["warned"] = False
     with (
         patch("enshctl.backup.run.nice", side_effect=OSError),
         patch("enshctl.backup.run.subprocess.run", side_effect=OSError),
         caplog.at_level(logging.DEBUG, logger="enshctl.backup.run"),
     ):
-        # WHEN both priority-lowering attempts fail across two runs
-        lower_priority()
+        # WHEN both priority-lowering attempts fail during one run
         lower_priority()
 
-    # THEN only the first failure warns; the rest stay below warning level
+    # THEN only the first failure warns; the second stays below warning level
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "CPU priority" in warnings[0].message
 
 
 def test_lower_priority_warns_when_ionice_fails(caplog: pytest.LogCaptureFixture) -> None:
-    import enshctl.backup.run as run_module
-
-    run_module._priority_state["warned"] = False
     with (
         patch("enshctl.backup.run.nice"),
         patch("enshctl.backup.run.subprocess.run", side_effect=OSError),

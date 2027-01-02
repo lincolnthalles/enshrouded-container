@@ -3,19 +3,15 @@
 import json
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from enshctl.config import (
     QueryEndpoint,
-    _resolve_array_overrides,
-    deep_merge,
     env_to_dict,
     generate_config,
     generated_query_endpoint,
     generated_save_directories,
-    parse_value,
-    snake_to_camel,
     write_generated_config,
 )
 from enshctl.paths import SAVE_DIR
@@ -30,71 +26,20 @@ def _read_save_dir(config_path: Path, *, backup_dir: Path = Path("/data/backups"
     return generated_save_directories(config_path, settings=_settings(backup_dir)).saves_dir
 
 
-def test_snake_to_camel_single() -> None:
-    assert snake_to_camel("NAME") == "name"
-    assert snake_to_camel("name") == "name"
+def test_generate_config_keeps_untargeted_nested_fields_and_preserves_base() -> None:
+    from unittest.mock import patch
 
+    # GIVEN a base config with game-written nested fields
+    base: dict[str, Any] = {"name": "Base", "gameSettings": {"isPvp": False, "slots": 4}}
 
-def test_snake_to_camel_multi() -> None:
-    assert snake_to_camel("GAME_SETTINGS") == "gameSettings"
-    assert snake_to_camel("PLAYER_HEALTH_FACTOR") == "playerHealthFactor"
+    # WHEN generating with one nested env override
+    with patch("enshctl.config.load_base_config", return_value=base):
+        result = generate_config({"ENSHROUDED_GAME_SETTINGS__IS_PVP": "true"}, is_persisted=False)
 
-
-def test_parse_value_bool() -> None:
-    assert parse_value("true") is True
-    assert parse_value("false") is False
-    assert parse_value("TRUE") is True
-    assert parse_value("FALSE") is False
-
-
-def test_parse_value_int() -> None:
-    assert parse_value("42") == 42
-    assert parse_value("-1") == -1
-    assert parse_value("0") == 0
-
-
-def test_parse_value_float() -> None:
-    assert parse_value("1.5") == 1.5
-    assert parse_value("-0.5") == -0.5
-
-
-def test_parse_value_string() -> None:
-    assert parse_value("hello") == "hello"
-    assert parse_value("My Server Name") == "My Server Name"
-
-
-def test_parse_value_json_array() -> None:
-    result = parse_value('["sword","shield"]')
-    assert result == ["sword", "shield"]
-
-
-def test_parse_value_json_object() -> None:
-    result = parse_value('{"key": "value"}')
-    assert result == {"key": "value"}
-
-
-def test_deep_merge_override() -> None:
-    base = {"name": "Base", "port": 15636}
-    override = {"name": "Override"}
-    result = deep_merge(base, override)
-    assert result["name"] == "Override"
-    assert result["port"] == 15636
-
-
-def test_deep_merge_nested() -> None:
-    base = {"gameSettings": {"isPVP": False, "slots": 4}}
-    override = {"gameSettings": {"isPVP": True}}
-    result = deep_merge(base, override)
-    assert result["gameSettings"]["isPVP"] is True
-    assert result["gameSettings"]["slots"] == 4
-
-
-def test_deep_merge_new_key() -> None:
-    base: dict[str, Any] = {"name": "Base"}
-    override = {"port": 9999}
-    result = deep_merge(base, override)
+    # THEN the override applies, the untargeted sibling survives, and the base is unmodified
+    assert result["gameSettings"] == {"isPvp": True, "slots": 4}
     assert result["name"] == "Base"
-    assert result["port"] == 9999
+    assert base == {"name": "Base", "gameSettings": {"isPvp": False, "slots": 4}}
 
 
 def test_env_to_dict_without_source_reads_process_environment() -> None:
@@ -122,13 +67,6 @@ def test_env_to_dict_with_explicit_source_ignores_process_environment() -> None:
     assert result == {"name": "Explicit"}
 
 
-def test_env_to_dict_ignores_empty_prefix_remainder() -> None:
-    # GIVEN a prefixed variable whose remainder is empty
-    # WHEN parsing it
-    # THEN it does not produce a config key
-    assert env_to_dict({"ENSHROUDED_": "ignored"}) == {}
-
-
 def test_env_to_dict_simple() -> None:
     result = env_to_dict({"ENSHROUDED_NAME": "Test Server"})
     assert result["name"] == "Test Server"
@@ -144,6 +82,29 @@ def test_env_to_dict_nested() -> None:
     assert result["gameSettings"]["isPvp"] is True
 
 
+def test_env_to_dict_ignores_empty_prefix_remainder() -> None:
+    # GIVEN a prefixed variable whose remainder is empty
+    # WHEN parsing it
+    # THEN it does not produce a config key
+    assert env_to_dict({"ENSHROUDED_": "ignored"}) == {}
+
+
+def test_env_to_dict_parses_float_value() -> None:
+    # GIVEN a nested day-time factor key with a decimal value
+    # WHEN parsing it
+    # THEN the value is the float, not the raw string
+    result = env_to_dict({"ENSHROUDED_GAME_SETTINGS__DAY_TIME_FACTOR": "1.5"})
+    assert result == {"gameSettings": {"dayTimeFactor": 1.5}}
+
+
+def test_env_to_dict_parses_json_array_value() -> None:
+    # GIVEN a key whose value is a JSON array
+    # WHEN parsing it
+    # THEN the value is the parsed array
+    result = env_to_dict({"ENSHROUDED_TAGS": '["English", "Exploration"]'})
+    assert result == {"tags": ["English", "Exploration"]}
+
+
 def test_env_to_dict_ignores_non_enshrouded() -> None:
     result = env_to_dict({"SERVER_NAME": "ignored"})
     assert result == {}
@@ -154,35 +115,49 @@ def test_env_to_dict_mixed_case_prefix() -> None:
     assert result["mixedCaseTest"] == 1
 
 
-def test_resolve_array_overrides() -> None:
+def test_generate_config_resolves_name_keyed_array_override() -> None:
+    from unittest.mock import patch
 
+    # GIVEN a base config whose userGroups are an array, overridden per group by env vars
     base: dict[str, Any] = {"userGroups": [{"name": "default"}], "bans": []}
-    merged: dict[str, Any] = {
-        "userGroups": {
-            "admin": {"password": "AdminXXXXXXXX", "canKickBan": True},
-            "friend": {"password": "FriendXXXXXXXX", "canKickBan": False},
-        },
-        "bans": [],
+    source = {
+        "ENSHROUDED_USER_GROUPS__ADMIN__PASSWORD": "AdminXXXXXXXX",
+        "ENSHROUDED_USER_GROUPS__ADMIN__CAN_KICK_BAN": "true",
+        "ENSHROUDED_USER_GROUPS__FRIEND__PASSWORD": "FriendXXXXXXXX",
+        "ENSHROUDED_USER_GROUPS__FRIEND__CAN_KICK_BAN": "false",
     }
-    _resolve_array_overrides(base, merged)
-    assert len(merged["userGroups"]) == 2
-    groups = {g["name"]: g for g in cast("list[dict[str, Any]]", merged["userGroups"])}
-    assert groups["admin"]["password"] == "AdminXXXXXXXX"
-    assert groups["admin"]["canKickBan"] is True
-    assert groups["friend"]["password"] == "FriendXXXXXXXX"
-    assert groups["friend"]["canKickBan"] is False
-    assert merged["bans"] == []
+
+    # WHEN generating the config
+    with patch("enshctl.config.load_base_config", return_value=base):
+        result = generate_config(source, is_persisted=False)
+
+    # THEN each env group becomes an array entry carrying its group name
+    assert result["userGroups"] == [
+        {"password": "AdminXXXXXXXX", "canKickBan": True, "name": "admin"},
+        {"password": "FriendXXXXXXXX", "canKickBan": False, "name": "friend"},
+    ]
+    assert result["bans"] == []
 
 
-def test_resolve_array_overrides_nested() -> None:
+def test_generate_config_resolves_nested_name_keyed_array_override() -> None:
+    from unittest.mock import patch
+
+    # GIVEN a nested base array overridden per entry by env vars
     base: dict[str, Any] = {"outer": {"items": []}}
-    merged: dict[str, Any] = {"outer": {"items": {"a": {"value": 1}, "b": {"value": 2}}}}
-    _resolve_array_overrides(base, merged)
-    items = cast("list[dict[str, Any]]", merged["outer"]["items"])
-    assert len(items) == 2
-    by_name = {i["name"]: i for i in items}
-    assert by_name["a"]["value"] == 1
-    assert by_name["b"]["value"] == 2
+    source = {
+        "ENSHROUDED_OUTER__ITEMS__A__VALUE": "1",
+        "ENSHROUDED_OUTER__ITEMS__B__VALUE": "2",
+    }
+
+    # WHEN generating the config
+    with patch("enshctl.config.load_base_config", return_value=base):
+        result = generate_config(source, is_persisted=False)
+
+    # THEN the nested entries become an array carrying their entry names
+    assert result["outer"]["items"] == [
+        {"value": 1, "name": "a"},
+        {"value": 2, "name": "b"},
+    ]
 
 
 def test_generated_save_dir_reads_absolute_path(tmp_path: Path) -> None:

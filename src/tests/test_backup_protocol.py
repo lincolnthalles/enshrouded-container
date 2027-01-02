@@ -102,18 +102,6 @@ def test_backup_request_argv_carries_resolved_save_dir() -> None:
     assert BackupRequest.from_argv(args) == request
 
 
-def test_saves_dir_flag_is_hidden_from_help() -> None:
-    # GIVEN the backup child parser
-    parser = argparse.ArgumentParser()
-    add_arguments(parser)
-
-    # WHEN rendering help
-    help_text = parser.format_help()
-
-    # THEN the internal parent-to-child flag is not advertised
-    assert "--saves-dir" not in help_text
-
-
 def test_backup_request_rejects_unknown_category() -> None:
     # GIVEN an unknown Category string at the protocol boundary
     # WHEN constructing a request

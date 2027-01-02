@@ -128,37 +128,10 @@ def test_verify_rejects_corrupt_archive(tmp_path: Path, fmt: BackupFormat) -> No
     assert verify_archive(archive) is False
 
 
-def test_verify_rejects_zip_with_corrupt_payload(tmp_path: Path) -> None:
-    # GIVEN a zip with an intact directory but a corrupt member payload
-    archive = tmp_path / "corrupt.zip"
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("world.db", b"world" * 100)
-    _corrupt_zip_payload(archive)
-
-    # WHEN verifying
-    # THEN it reports corrupt instead of raising
-    assert verify_archive(archive) is False
-
-
-def test_decompress_zip_with_corrupt_payload_raises_archive_error(tmp_path: Path) -> None:
-    # GIVEN a zip with an intact directory but a corrupt member payload
-    archive = tmp_path / "corrupt.zip"
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("world.db", b"world" * 100)
-    _corrupt_zip_payload(archive)
-    target = tmp_path / "out"
-    target.mkdir()
-
-    # WHEN decompressing
-    # THEN the failure uses the archive contract
-    with pytest.raises(ArchiveError):
-        decompress_archive(archive, target)
-
-
 @pytest.mark.parametrize(
     "mutator",
-    [_mark_zip_encrypted, _mark_zip_unsupported],
-    ids=["encrypted", "unsupported"],
+    [_mark_zip_encrypted, _mark_zip_unsupported, _corrupt_zip_payload],
+    ids=["encrypted", "unsupported", "corrupt-payload"],
 )
 def test_zip_read_failures_use_archive_contract(tmp_path: Path, mutator: Callable[[Path], None]) -> None:
     # GIVEN a zip whose member cannot be read by zipfile

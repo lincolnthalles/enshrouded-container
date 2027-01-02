@@ -42,11 +42,20 @@ class TestDownloadCredentialResolution:
 
     @patch("enshctl.commands.download.download_flow")
     def test_settings_credentials_used_when_no_cli_flags(self, mock_flow: MagicMock) -> None:
-        # GIVEN credentials only in settings
+        # GIVEN credentials and ManifestHub settings only in the settings object
+        settings = replace(
+            _settings_with_credentials(),
+            manifesthub_api_url="https://mirror.example.com",
+            manifesthub_api_token="token",
+            depot_keys_repo="repo",
+        )
+
         # WHEN running the download command
-        download.run(_settings_with_credentials(), ["999"])
-        # THEN the settings credentials pass through
+        download.run(settings, ["999"])
+
+        # THEN the whole settings object passes through, not only the credential fields
         _assert_download_call(mock_flow, "env_user", "env_pass")
+        assert mock_flow.download_version.call_args[0][1] == settings
 
     @patch("enshctl.commands.download.download_flow")
     def test_no_credentials_when_nothing_provided(self, mock_flow: MagicMock) -> None:
@@ -86,15 +95,6 @@ class TestDownloadCredentialResolution:
         _assert_download_call(mock_flow, None, "cli_pass")
 
     @patch("enshctl.commands.download.download_flow")
-    def test_settings_object_carries_credentials(self, mock_flow: MagicMock) -> None:
-        # GIVEN settings loaded from env values and no CLI flags
-        # WHEN running the download command
-        download.run(_settings_with_credentials(), ["999"])
-        # THEN the settings object passed to download matches the env-derived values
-        settings = mock_flow.download_version.call_args[0][1]
-        assert settings == replace(AppSettings(), steam_username="env_user", steam_password="env_pass")
-
-    @patch("enshctl.commands.download.download_flow")
     def test_command_loads_settings_when_none_injected(self, mock_flow: MagicMock) -> None:
         # GIVEN no injected settings object
         # WHEN running the download command
@@ -102,15 +102,6 @@ class TestDownloadCredentialResolution:
             download.run(argv=["999"])
         # THEN the command loads settings and uses their credentials
         _assert_download_call(mock_flow, "env_user", "env_pass")
-
-    @patch("enshctl.commands.download.download_flow")
-    def test_settings_api_url_is_preserved(self, mock_flow: MagicMock) -> None:
-        # GIVEN a settings object carrying a normalized API URL
-        settings = replace(load_settings({}), manifesthub_api_url="https://mirror.example.com")
-        # WHEN running the download command
-        download.run(settings, ["999"])
-        # THEN the URL passes through unchanged
-        assert mock_flow.download_version.call_args[0][1].manifesthub_api_url == "https://mirror.example.com"
 
 
 class TestCredentialLoggingSafety:

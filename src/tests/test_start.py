@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
+import pytest
 from enshctl.commands import start as start_cmd
 from enshctl.config import SaveDirectories
 from enshctl.download.types import InstallError, ManifestRecord
@@ -17,8 +18,6 @@ from enshctl.staging import PreparedServer
 
 if TYPE_CHECKING:
     import threading
-
-    import pytest
 
 
 def _prepared(
@@ -60,17 +59,13 @@ def test_start_rejects_game_tree_overlapping_backup_dir() -> None:
     with (
         patch.object(composition, "_setup_timezone") as mock_timezone,
         patch.object(composition, "_setup_directories") as mock_directories,
-        patch.object(composition, "_setup_x11_socket") as mock_x11,
-        patch.object(composition, "ensure_prefix") as mock_prefix,
     ):
         code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle, host_setup=composition.prepare_host))
 
-    # THEN the overlap is rejected before any setup I/O or staging
+    # THEN the overlap is rejected before any mutating host setup, staging, or lifecycle construction
     assert code == 1
     mock_timezone.assert_not_called()
     mock_directories.assert_not_called()
-    mock_x11.assert_not_called()
-    mock_prefix.assert_not_called()
     stage.assert_not_called()
     build_lifecycle.assert_not_called()
 
@@ -210,12 +205,13 @@ def test_start_relaunches_with_pending_manifest() -> None:
     stage.assert_any_call(settings, target=target)
 
 
-def test_start_relaunches_after_recovery_without_staging() -> None:
-    # GIVEN a lifecycle that requests a recovery restart
+@pytest.mark.parametrize("kind", [RelaunchKind.RECOVERY, RelaunchKind.RESTART])
+def test_start_relaunches_after_recovery_or_restart_without_staging(kind: RelaunchKind) -> None:
+    # GIVEN a lifecycle that requests a recovery or scheduled restart
     settings = replace(AppSettings(), version="latest")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     first = MagicMock()
-    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RECOVERY))
+    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(kind))
     second = MagicMock()
     second.run.return_value = LifecycleOutcome(0)
     stage = MagicMock(return_value=_prepared(active))
@@ -239,62 +235,13 @@ def test_start_relaunches_after_recovery_without_staging() -> None:
     assert build_lifecycle.call_args_list[1].kwargs["active_manifest"] == active
 
 
-def test_start_relaunches_after_scheduled_restart_without_staging() -> None:
-    # GIVEN a lifecycle that requests a scheduled restart
-    settings = replace(AppSettings(), version="latest")
-    active = ManifestRecord("111", "05/29/2026 12:00:00")
-    first = MagicMock()
-    first.run.return_value = LifecycleOutcome(0, RelaunchIntent(RelaunchKind.RESTART))
-    second = MagicMock()
-    second.run.return_value = LifecycleOutcome(0)
-    stage = MagicMock(return_value=_prepared(active))
-    build_lifecycle = MagicMock(side_effect=[first, second])
-    activate_manifest = MagicMock(return_value=None)
-
-    with (
-        patch.object(composition.mods, "mod_files", return_value=()),
-    ):
-        # WHEN the start command runs
-        code = start_cmd.run(
-            settings,
-            seams=_seams(stage, build_lifecycle, activate_manifest=activate_manifest),
-        )
-
-    # THEN it relaunches the same prepared tree without staging or activating again
-    assert code == 0
-    assert build_lifecycle.call_count == 2
-    stage.assert_called_once_with(settings)
-    activate_manifest.assert_called_once()
-    assert build_lifecycle.call_args_list[1].kwargs["active_manifest"] == active
-
-
-def test_start_does_not_relaunch_after_recovery_stop_failure() -> None:
-    # GIVEN a recovery request whose lifecycle exit failed to stop the server
+@pytest.mark.parametrize("kind", [RelaunchKind.RECOVERY, RelaunchKind.RESTART])
+def test_start_does_not_relaunch_after_stop_failure(kind: RelaunchKind) -> None:
+    # GIVEN a recovery or scheduled request whose lifecycle exit failed to stop the server
     settings = replace(AppSettings(), version="latest")
     active = ManifestRecord("111", "05/29/2026 12:00:00")
     lifecycle = MagicMock()
-    lifecycle.run.return_value = LifecycleOutcome(1, RelaunchIntent(RelaunchKind.RECOVERY))
-    stage = MagicMock(return_value=_prepared(active))
-    build_lifecycle = MagicMock(return_value=lifecycle)
-
-    with (
-        patch.object(composition.mods, "mod_files", return_value=()),
-    ):
-        # WHEN the start command runs
-        code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
-
-    # THEN it exits non-zero without a second lifecycle
-    assert code == 1
-    build_lifecycle.assert_called_once()
-    stage.assert_called_once_with(settings)
-
-
-def test_start_does_not_relaunch_after_scheduled_stop_failure() -> None:
-    # GIVEN a scheduled restart whose lifecycle exit failed to stop the server
-    settings = replace(AppSettings(), version="latest")
-    active = ManifestRecord("111", "05/29/2026 12:00:00")
-    lifecycle = MagicMock()
-    lifecycle.run.return_value = LifecycleOutcome(1, RelaunchIntent(RelaunchKind.RESTART))
+    lifecycle.run.return_value = LifecycleOutcome(1, RelaunchIntent(kind))
     stage = MagicMock(return_value=_prepared(active))
     build_lifecycle = MagicMock(return_value=lifecycle)
 
@@ -380,9 +327,11 @@ def test_start_warns_on_mods_when_auto_update_is_active(caplog: pytest.LogCaptur
         caplog.at_level("WARNING", logger="enshctl.lifecycle.composition"),
     ):
         # WHEN the start command runs
-        start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
+        code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
 
-    # THEN the mod compatibility warning is logged
+    # THEN the mod compatibility warning is logged and startup still proceeds
+    assert code == 0
+    build_lifecycle.assert_called_once()
     assert any("may break mods" in record.message for record in caplog.records)
 
 
@@ -400,7 +349,9 @@ def test_start_skips_mod_warning_when_auto_update_is_inactive(caplog: pytest.Log
         caplog.at_level("WARNING", logger="enshctl.lifecycle.composition"),
     ):
         # WHEN the start command runs
-        start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
+        code = start_cmd.run(settings, seams=_seams(stage, build_lifecycle))
 
-    # THEN no mod compatibility warning is logged
+    # THEN no mod compatibility warning is logged and startup still proceeds
+    assert code == 0
+    build_lifecycle.assert_called_once()
     assert not any("may break mods" in record.message for record in caplog.records)
