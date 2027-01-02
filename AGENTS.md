@@ -97,6 +97,8 @@ Toolchain: pyrefly `preset = "strict"`, full annotations on new code. Ruff `sele
 - Isolation: inject env-derived values as arguments; do NOT mutate `os.environ`. Mock only at the system seam (subprocess, filesystem, network), never domain logic. The interface is the test surface; on deepening, replace-don't-layer (delete superseded shallow unit tests once deep interface coverage exists, without weakening observable-behavior coverage).
 - Inline BDD-style comments `# GIVEN` / `# WHEN` / `# THEN` (`# AND` as needed) + high-signal description, splitting each test into logical blocks whenever it doesn't get redundant and improves readability.
 - Only high-value regression tests covering success, failure, and edge cases. No tests for statically defined values, no negative tests for removed logic.
+- Tests must earn their keep: do not create paranoia tests (non-events, absences, excluded inputs) or insanity tests (asserting every logger or metric line ran), and flag them in review; each test must name the valued behavior it protects. Keep a negative assertion only when it pins a named safety or contract guarantee.
+- Temporary probe tests may confirm current behavior during investigation; remove them before delivery, and convert any valued finding into a named outcome test before keeping it.
 
 ## Docker
 

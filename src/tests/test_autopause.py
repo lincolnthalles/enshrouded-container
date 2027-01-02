@@ -723,7 +723,7 @@ def test_session_machine_cap_vetoes_pause(tmp_path: Path) -> None:
     assert control.read_status().session_veto is True  # type: ignore[union-attr]
 
 
-def test_enabled_controller_logs_malformed_session_veto(
+def test_malformed_session_block_vetoes_and_warns(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -738,6 +738,7 @@ def test_enabled_controller_logs_malformed_session_veto(
     )
     tracker.observe("[session] ----------------------------------------", now=0)
     process = _Process()
+    control = ControlFiles(root=tmp_path, puid=0, pgid=0)
 
     # WHEN the controller runs
     with caplog.at_level("WARNING", logger="enshctl.lifecycle.autopause"):
@@ -747,17 +748,20 @@ def test_enabled_controller_logs_malformed_session_veto(
                 driver=driver,
                 tracker=tracker,
                 process=process,
-                control=ControlFiles(root=tmp_path, puid=0, pgid=0),
+                control=control,
                 wake=_Wake(),
             ),
             driver,
         )
 
-    # THEN the enabled controller names the veto
+    # THEN the enabled controller records the veto and names it in a warning
+    assert process.suspended == 0
+    assert control.read_status() is not None
+    assert control.read_status().session_veto is True  # type: ignore[union-attr]
     assert "session block malformed" in caplog.text
 
 
-def test_controller_logs_pending_join_expiry(
+def test_pending_join_expiry_clears_status_and_warns(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -767,6 +771,7 @@ def test_controller_logs_pending_join_expiry(
     _ready(tracker)
     tracker.observe("[online] Session accepted with peer (steamid:99999999999999999)", now=0)
     process = _Process()
+    control = ControlFiles(root=tmp_path, puid=0, pgid=0)
     settings = replace(_settings(), auto_pause_idle_timeout=300)
 
     # WHEN the controller reaches the expiry
@@ -777,20 +782,22 @@ def test_controller_logs_pending_join_expiry(
                 driver=driver,
                 tracker=tracker,
                 process=process,
-                control=ControlFiles(root=tmp_path, puid=0, pgid=0),
+                control=control,
                 wake=_Wake(),
                 settings=settings,
             ),
             driver,
         )
 
-    # THEN the controller logs the expiry
+    # THEN the pending join is cleared from status and the expiry is warned
+    assert tracker.snapshot().pending_join_until is None
+    assert control.read_status() is not None
+    assert control.read_status().pending_join is False  # type: ignore[union-attr]
     assert "pending player join expired" in caplog.text
 
 
-def test_completed_join_before_deadline_does_not_log_expiry(
+def test_completed_join_before_deadline_avoids_expiry(
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # GIVEN a pending join and a completed join just before the deadline
     driver = _Driver(stop_at=65)
@@ -804,30 +811,31 @@ def test_completed_join_before_deadline_does_not_log_expiry(
 
     driver.on_wait = _join_before_deadline
     process = _Process()
+    control = ControlFiles(root=tmp_path, puid=0, pgid=0)
     settings = replace(_settings(), auto_pause_idle_timeout=300)
 
     # WHEN the controller runs past the deadline
-    with caplog.at_level("WARNING", logger="enshctl.lifecycle.autopause"):
-        _run(
-            _controller(
-                tmp_path=tmp_path,
-                driver=driver,
-                tracker=tracker,
-                process=process,
-                control=ControlFiles(root=tmp_path, puid=0, pgid=0),
-                wake=_Wake(),
-                settings=settings,
-            ),
-            driver,
-        )
+    _run(
+        _controller(
+            tmp_path=tmp_path,
+            driver=driver,
+            tracker=tracker,
+            process=process,
+            control=control,
+            wake=_Wake(),
+            settings=settings,
+        ),
+        driver,
+    )
 
-    # THEN no false expiry warning is emitted
-    assert "pending player join expired" not in caplog.text
+    # THEN the completed join clears the window before expiry and status records no pending join
+    assert tracker.snapshot().pending_join_expired_at is None
+    assert control.read_status() is not None
+    assert control.read_status().pending_join is False  # type: ignore[union-attr]
 
 
-def test_paused_controller_does_not_log_session_vetoes(
+def test_paused_controller_stays_paused_past_session_freshness(
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # GIVEN a paused server whose Session block becomes stale
     driver = _Driver(stop_at=100)
@@ -835,27 +843,29 @@ def test_paused_controller_does_not_log_session_vetoes(
     _ready(tracker)
     _empty_session(tracker)
     process = _Process()
+    control = ControlFiles(root=tmp_path, puid=0, pgid=0)
 
     # WHEN the controller remains paused past the Session freshness window
-    with caplog.at_level("WARNING", logger="enshctl.lifecycle.autopause"):
-        _run(
-            _controller(
-                tmp_path=tmp_path,
-                driver=driver,
-                tracker=tracker,
-                process=process,
-                control=ControlFiles(root=tmp_path, puid=0, pgid=0),
-                wake=_Wake(),
-            ),
-            driver,
-        )
+    _run(
+        _controller(
+            tmp_path=tmp_path,
+            driver=driver,
+            tracker=tracker,
+            process=process,
+            control=control,
+            wake=_Wake(),
+        ),
+        driver,
+    )
 
-    # THEN it does not emit a misleading cannot-pause warning while paused
+    # THEN the paused state is preserved and reported while the Session evidence goes stale
     assert process.suspended == 1
-    assert "Auto Pause: cannot pause" not in caplog.text
+    assert control.is_paused() is True
+    assert control.read_status() is not None
+    assert control.read_status().state == "paused"  # type: ignore[union-attr]
 
 
-def test_operator_disabled_controller_is_silent(
+def test_operator_disabled_controller_stays_disabled_and_silent(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -887,10 +897,11 @@ def test_operator_disabled_controller_is_silent(
             driver,
         )
 
-    # THEN it does not emit an Auto Pause veto and reports disabled
-    assert "Auto Pause: cannot pause" not in caplog.text
+    # THEN it stays idle, reports disabled, and emits no Auto Pause veto
+    assert process.suspended == 0
     assert control.read_status() is not None
     assert control.read_status().state == "disabled"  # type: ignore[union-attr]
+    assert "Auto Pause: cannot pause" not in caplog.text
 
 
 def test_controller_expires_unnamed_handle_with_summaries_disabled(
@@ -1396,7 +1407,6 @@ def test_manual_resume_arms_the_session_failure_guard(
     # THEN the guard requests one recovery restart and names the evidence
     assert restarts == [RelaunchIntent(RelaunchKind.RECOVERY)]
     assert "Auto Pause: requesting a recovery restart after repeated session errors" in caplog.text
-    assert "(4003)" not in caplog.text
 
 
 def test_disable_resume_does_not_arm_the_session_failure_guard(tmp_path: Path) -> None:

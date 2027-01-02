@@ -142,7 +142,7 @@ def test_resolve_rollback_rejects_escape() -> None:
     assert resolve_rollback_backup(settings) is None
 
 
-def test_restore_at_startup_ignores_when_disabled(caplog: pytest.LogCaptureFixture) -> None:
+def test_restore_at_startup_is_silent_noop_when_disabled(caplog: pytest.LogCaptureFixture) -> None:
     # GIVEN rollback disabled with file and cron left configured for future use
     settings = _settings(rollback_enabled=False, rollback_file="b.tar.zst", rollback_cron="*/30 * * * *")
 
@@ -150,7 +150,7 @@ def test_restore_at_startup_ignores_when_disabled(caplog: pytest.LogCaptureFixtu
     with caplog.at_level("WARNING", logger="enshctl.lifecycle.rollback"):
         outcome = restore_at_startup(settings, SaveDirectories(Path("/tmp/saves")))
 
-    # THEN nothing runs and nothing is logged
+    # THEN no restore is attempted and the disabled settings are silently ignored
     assert outcome is None
     assert caplog.records == []
 

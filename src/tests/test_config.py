@@ -410,7 +410,7 @@ def test_write_generated_config_resolves_invalid_save_dir_before_write(
     assert "Using save directory" in caplog.text
 
 
-def test_write_generated_config_preserves_absolute_save_dir(
+def test_write_generated_config_preserves_absolute_save_dir_without_warning(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:

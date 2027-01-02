@@ -108,7 +108,7 @@ def test_resource_poller_suspends_and_resumes_with_quiet_window(caplog: pytest.L
     assert cpu_ticks.call_count > reads_before_resume
 
 
-def test_resource_poller_reads_no_baseline_while_quiet(caplog: pytest.LogCaptureFixture) -> None:
+def test_resource_poller_reads_no_baseline_while_quiet() -> None:
     # GIVEN a poller started while the quiet window is already held
     gate = _ObservedGate()
     assert gate.try_quiet() is True
@@ -120,7 +120,6 @@ def test_resource_poller_reads_no_baseline_while_quiet(caplog: pytest.LogCapture
         patch.object(resources, "read_pid_rss", return_value=10),
         patch.object(resources, "read_system_cpu_ticks", return_value=1000),
         patch.object(resources, "get_all_child_pids", return_value=[]),
-        caplog.at_level("INFO", logger="enshctl.resources"),
     ):
         thread = resources.start_resource_poller(
             1,

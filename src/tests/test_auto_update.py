@@ -506,7 +506,7 @@ def test_ended_stream_blocks_the_restart() -> None:
     _assert_gate_blocked(lambda tracker: _session(tracker, now=50), stream_healthy=lambda: False)
 
 
-def test_older_candidate_is_ignored(caplog: pytest.LogCaptureFixture) -> None:
+def test_older_candidate_does_not_downgrade_or_warn(caplog: pytest.LogCaptureFixture) -> None:
     # GIVEN a listed candidate older than the Active Manifest
     driver = _Driver(stop_at=150)
     tracker = _tracker()
@@ -526,7 +526,7 @@ def test_older_candidate_is_ignored(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING, logger="enshctl.lifecycle.auto_update"):
         thread = _run(controller, threading.Event())
 
-    # THEN the older candidate is ignored
+    # THEN the server keeps its Active Manifest and no update warning is logged
     assert not thread.is_alive()
     assert downloaded == []
     assert relaunches == []

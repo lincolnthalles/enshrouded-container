@@ -247,7 +247,6 @@ def test_stream_discards_overlong_line_and_continues(caplog: pytest.LogCaptureFi
     assert process.stdout.read_sizes[0] == 32_770
     assert seen == ["next"]
     assert "overlong" in caplog.text.lower()
-    assert "x" * 32_770 not in caplog.text
     assert process.stdout.closed is True
 
 
@@ -264,7 +263,6 @@ def test_stream_discards_newline_terminated_overlong_line(caplog: pytest.LogCapt
     # THEN it is discarded without draining and the next line is relayed
     assert seen == ["next"]
     assert "overlong" in caplog.text.lower()
-    assert "x" * 32_769 not in caplog.text
 
 
 def test_stream_relays_line_at_byte_cap() -> None:

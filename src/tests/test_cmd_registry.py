@@ -1,7 +1,5 @@
 """Tests for cmd subcommand registry."""
 
-from collections.abc import Callable
-
 from enshctl.commands import COMMANDS
 from enshctl.commands.autopause import run as autopause_run
 from enshctl.commands.backup import run as backup_run
@@ -15,36 +13,16 @@ from enshctl.commands.verify import run as verify_run
 from enshctl.commands.version_info import run as version_info_run
 
 
-def test_registry_has_all_commands() -> None:
-    expected = {
-        "autopause",
-        "backup",
-        "debug-config",
-        "download",
-        "install",
-        "prune",
-        "restore",
-        "start",
-        "verify",
-        "version-info",
-    }
-    assert set(COMMANDS.keys()) == expected
-
-
-def test_registry_values_are_callables() -> None:
-    for name, func in COMMANDS.items():
-        assert callable(func), f"{name} is not callable"
-        assert isinstance(func, Callable)
-
-
-def test_registry_maps_to_correct_functions() -> None:
-    assert COMMANDS["autopause"] is autopause_run
-    assert COMMANDS["backup"] is backup_run
-    assert COMMANDS["debug-config"] is debug_config_run
-    assert COMMANDS["download"] is download_run
-    assert COMMANDS["install"] is install_run
-    assert COMMANDS["prune"] is prune_run
-    assert COMMANDS["restore"] is restore_run
-    assert COMMANDS["start"] is start_run
-    assert COMMANDS["verify"] is verify_run
-    assert COMMANDS["version-info"] is version_info_run
+def test_registry_maps_every_command_to_its_handler() -> None:
+    assert {
+        "autopause": autopause_run,
+        "backup": backup_run,
+        "debug-config": debug_config_run,
+        "download": download_run,
+        "install": install_run,
+        "prune": prune_run,
+        "restore": restore_run,
+        "start": start_run,
+        "verify": verify_run,
+        "version-info": version_info_run,
+    } == COMMANDS

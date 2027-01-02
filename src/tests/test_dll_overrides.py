@@ -4,18 +4,14 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-from enshctl.mods import DEFAULT_DLL_OVERRIDES, generate_dll_overrides, resolve_dll_overrides
+from enshctl.mods import generate_dll_overrides, resolve_dll_overrides
 from enshctl.settings import AppSettings
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_default_overrides_constant() -> None:
-    assert DEFAULT_DLL_OVERRIDES == "mscoree,mshtml="
-
-
-def test_no_dlls(tmp_path: Path) -> None:
+def test_generate_overrides_without_dlls_returns_baseline(tmp_path: Path) -> None:
     result = generate_dll_overrides(tmp_path)
     assert result == "mscoree,mshtml="
 
@@ -69,11 +65,6 @@ def test_non_dll_files_ignored(tmp_path: Path) -> None:
     (tmp_path / "mylib.dll").touch()
     result = generate_dll_overrides(tmp_path)
     assert result == "mscoree,mshtml=,mylib=n"
-
-
-def test_empty_mod_overlay_dir(tmp_path: Path) -> None:
-    result = generate_dll_overrides(tmp_path)
-    assert result == "mscoree,mshtml="
 
 
 def test_nonexistent_mod_overlay_dir(tmp_path: Path) -> None:
