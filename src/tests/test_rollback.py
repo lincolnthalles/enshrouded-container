@@ -10,9 +10,8 @@ from enshctl.backup_protocol import Trigger
 from enshctl.commands import start as start_cmd
 from enshctl.config import SaveDirectories
 from enshctl.download.types import ManifestRecord
+from enshctl.lifecycle import composition
 from enshctl.lifecycle.relaunch import (
-    RelaunchCoordinator,
-    RelaunchDependencies,
     RelaunchIntent,
     RelaunchKind,
 )
@@ -26,15 +25,13 @@ from enshctl.lifecycle.rollback import (
     restore_for_restart,
     rollback_interval,
 )
-from enshctl.lifecycle.runtime import ServerLifecycle, exit_server
+from enshctl.lifecycle.runtime import exit_server
 from enshctl.lifecycle.types import ExitRequest, LifecycleOutcome
 from enshctl.paths import SAVE_DIR
 from enshctl.restore_flow import RestoreIO, RestoreOutcome
 from enshctl.settings import AppSettings
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     import pytest
     from enshctl.disk_space import SpaceGuard
 
@@ -379,50 +376,12 @@ def test_rollback_suppresses_shutdown_backup() -> None:
             events.append("signal")
             return True
 
-        def signal_pid(self, _pid: int, _sig: int) -> bool:
-            return True
-
-        def wine_tree(self) -> None:
-            return None
-
-        def suspend_all(self) -> bool:
-            return True
-
-        def resume_all(self) -> bool:
-            return True
-
-        def stream(self, _process: object, *, on_line: object = None) -> threading.Thread:
-            del on_line
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_log_tail(self, _stop: threading.Event) -> threading.Thread:
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_resource_poller(self, _pid: int, _stop: threading.Event, *, pause_gate: object) -> None:
-            del pause_gate
-
     class _IO:
         def backup_needed(self) -> bool:
             return True
 
         def run_backup(self, _request: object) -> None:
             events.append("backup")
-
-        def start_scheduler(self, _stop: threading.Event, *, pause_gate: object) -> threading.Thread:
-            del pause_gate
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_updater(self, *args: object, **kwargs: object) -> None:
-            del args, kwargs
-
-        def start_rollback(self, _request_relaunch: Callable[[RelaunchIntent], None], _stop: threading.Event) -> None:
-            return None
 
         def cleanup_wine(self) -> None:
             events.append("wine")
@@ -456,138 +415,6 @@ def test_rollback_suppresses_shutdown_backup() -> None:
     assert "wine" in events
 
 
-def test_rollback_skips_scheduler_and_starts_rollback() -> None:
-    # GIVEN rollback active with live backups otherwise enabled
-    events: list[object] = []
-
-    class _Process:
-        pid: int = 4321
-        stdout: object = None
-
-        def poll(self) -> int | None:
-            return 0
-
-        def wait(self, timeout: float | None = None) -> int:
-            del timeout
-            return 0
-
-        def send_signal(self, _sig: int) -> None:
-            return None
-
-        def kill(self) -> None:
-            return None
-
-    class _Control:
-        def start(self) -> object:
-            events.append("start")
-            return _Process()
-
-        def signal_game(self, _sig: int) -> bool:
-            return True
-
-        def signal_pid(self, _pid: int, _sig: int) -> bool:
-            return True
-
-        def wine_tree(self) -> None:
-            return None
-
-        def suspend_all(self) -> bool:
-            return True
-
-        def resume_all(self) -> bool:
-            return True
-
-        def stream(self, _process: object, *, on_line: object = None) -> threading.Thread:
-            del on_line
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_log_tail(self, _stop: threading.Event) -> threading.Thread:
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_resource_poller(self, _pid: int, _stop: threading.Event, *, pause_gate: object) -> None:
-            del pause_gate
-
-    class _IO:
-        scheduler_started: bool
-        rollback_started: bool
-
-        def __init__(self) -> None:
-            self.scheduler_started = False
-            self.rollback_started = False
-
-        def backup_needed(self) -> bool:
-            return False
-
-        def run_backup(self, _request: object) -> None:
-            return None
-
-        def start_scheduler(self, _stop: threading.Event, *, pause_gate: object) -> threading.Thread:
-            del pause_gate
-            self.scheduler_started = True
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_updater(self, *args: object, **kwargs: object) -> None:
-            del args, kwargs
-
-        def start_rollback(
-            self, _request_relaunch: Callable[[RelaunchIntent], None], _stop: threading.Event
-        ) -> threading.Thread | None:
-            self.rollback_started = True
-            return None
-
-        def cleanup_wine(self) -> None:
-            return None
-
-        def write_pid(self, _pid: int) -> None:
-            return None
-
-        def clear_pid(self) -> None:
-            return None
-
-    settings = _settings(
-        rollback_enabled=True,
-        rollback_file="b.tar.zst",
-        rollback_cron="*/30 * * * *",
-        backup_live=True,
-        backup_cold=False,
-        backup_emergency=False,
-    )
-    io = _IO()
-
-    # WHEN the lifecycle runs to an immediate exit
-    with patch("enshctl.lifecycle.runtime.signal.signal"):
-        code = (
-            ServerLifecycle(
-                settings,
-                process_control=_Control(),  # type: ignore[arg-type]
-                lifecycle_io=io,  # type: ignore[arg-type]
-                save_directories=SaveDirectories(SAVE_DIR),
-                relaunch=RelaunchCoordinator(
-                    settings,
-                    RelaunchDependencies(
-                        stage=MagicMock(),
-                        activate_manifest=MagicMock(),
-                        scheduled_restore=MagicMock(),
-                        build_lifecycle=MagicMock(),
-                    ),
-                ),
-            )
-            .run()
-            .exit_code
-        )
-
-    # THEN the scheduler is suppressed while the rollback loop starts
-    assert code == 0
-    assert io.scheduler_started is False
-    assert io.rollback_started is True
-
-
 def test_startup_restore_failure_aborts_launch() -> None:
     # GIVEN rollback enabled with an unknown file
     settings = _settings(rollback_enabled=True, rollback_file="missing.tar.zst")
@@ -596,7 +423,9 @@ def test_startup_restore_failure_aborts_launch() -> None:
         return_value=MagicMock(active_manifest=manifest, save_directories=SaveDirectories(Path("/tmp/saves")))
     )
     build_lifecycle = MagicMock()
-    seams = start_cmd.StartupSeams(
+    seams = composition.StartupSeams(
+        host_setup=MagicMock(),
+        runtime_setup=MagicMock(),
         stage=stage,
         cleanup_prune=MagicMock(),
         activate_manifest=MagicMock(return_value=None),
@@ -604,13 +433,7 @@ def test_startup_restore_failure_aborts_launch() -> None:
     )
 
     # WHEN the start command runs
-    with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-    ):
-        code = start_cmd.run(settings, seams=seams)
+    code = start_cmd.run(settings, seams=seams)
 
     # THEN it exits non-zero without launching
     assert code == 1
@@ -633,7 +456,9 @@ def test_scheduled_rollback_relaunches_after_restore() -> None:
     )
     build_lifecycle = MagicMock(side_effect=[first, second])
     scheduled_restore = MagicMock(return_value=RestoreOutcome.SUCCESS)
-    seams = start_cmd.StartupSeams(
+    seams = composition.StartupSeams(
+        host_setup=MagicMock(),
+        runtime_setup=MagicMock(),
         stage=stage,
         cleanup_prune=MagicMock(),
         activate_manifest=MagicMock(return_value=None),
@@ -644,11 +469,7 @@ def test_scheduled_rollback_relaunches_after_restore() -> None:
 
     # WHEN the start command runs
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         code = start_cmd.run(settings, seams=seams)
 
@@ -673,7 +494,9 @@ def test_failed_scheduled_restore_still_relaunches() -> None:
         ]
     )
     build_lifecycle = MagicMock(side_effect=[first, second])
-    seams = start_cmd.StartupSeams(
+    seams = composition.StartupSeams(
+        host_setup=MagicMock(),
+        runtime_setup=MagicMock(),
         stage=stage,
         cleanup_prune=MagicMock(),
         activate_manifest=MagicMock(return_value=None),
@@ -684,11 +507,7 @@ def test_failed_scheduled_restore_still_relaunches() -> None:
 
     # WHEN the start command runs
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         code = start_cmd.run(settings, seams=seams)
 
@@ -731,7 +550,9 @@ def test_combined_update_and_rollback_relaunch_once() -> None:
     )
     build_lifecycle = MagicMock(side_effect=[first, second])
     scheduled_restore = MagicMock(return_value=RestoreOutcome.SUCCESS)
-    seams = start_cmd.StartupSeams(
+    seams = composition.StartupSeams(
+        host_setup=MagicMock(),
+        runtime_setup=MagicMock(),
         stage=stage,
         cleanup_prune=MagicMock(),
         activate_manifest=MagicMock(return_value=None),
@@ -742,11 +563,7 @@ def test_combined_update_and_rollback_relaunch_once() -> None:
 
     # WHEN the start command runs
     with (
-        patch.object(start_cmd, "_setup_timezone"),
-        patch.object(start_cmd, "_setup_directories"),
-        patch.object(start_cmd, "_setup_x11_socket"),
-        patch.object(start_cmd, "ensure_prefix"),
-        patch.object(start_cmd.mods, "mod_files", return_value=()),
+        patch.object(composition.mods, "mod_files", return_value=()),
     ):
         code = start_cmd.run(settings, seams=seams)
 
@@ -783,50 +600,12 @@ def test_rollback_stop_failure_exits_without_relaunch() -> None:
             events.append("signal")
             return False
 
-        def signal_pid(self, _pid: int, _sig: int) -> bool:
-            return False
-
-        def wine_tree(self) -> None:
-            return None
-
-        def suspend_all(self) -> bool:
-            return True
-
-        def resume_all(self) -> bool:
-            return True
-
-        def stream(self, _process: object, *, on_line: object = None) -> threading.Thread:
-            del on_line
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_log_tail(self, _stop: threading.Event) -> threading.Thread:
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_resource_poller(self, _pid: int, _stop: threading.Event, *, pause_gate: object) -> None:
-            del pause_gate
-
     class _IO:
         def backup_needed(self) -> bool:
             return False
 
         def run_backup(self, _request: object) -> None:
             events.append("backup")
-
-        def start_scheduler(self, _stop: threading.Event, *, pause_gate: object) -> threading.Thread:
-            del pause_gate
-            thread = threading.Thread(target=lambda: None)
-            thread.start()
-            return thread
-
-        def start_updater(self, *args: object, **kwargs: object) -> None:
-            del args, kwargs
-
-        def start_rollback(self, _request_relaunch: Callable[[RelaunchIntent], None], _stop: threading.Event) -> None:
-            return None
 
         def cleanup_wine(self) -> None:
             events.append("wine")

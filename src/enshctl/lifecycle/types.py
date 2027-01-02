@@ -31,6 +31,14 @@ class PauseControl(Protocol):
     def resume_for_shutdown(self) -> None: ...
 
 
+class PauseProcess(Protocol):
+    """Process suspend and resume operations used by background loops."""
+
+    def suspend_all(self) -> bool: ...
+
+    def resume_all(self) -> bool: ...
+
+
 @dataclass(frozen=True)
 class ExitRequest:
     """One ordered lifecycle exit, carrying its Backup trigger and exit code."""

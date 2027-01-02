@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     from enshctl.config import QueryEndpoint
     from enshctl.lifecycle.pause_gate import PauseGate
+    from enshctl.lifecycle.types import PauseProcess
     from enshctl.lifecycle.wake import WakeSource
     from enshctl.presence import PresenceSnapshot, PresenceTracker
     from enshctl.settings import AppSettings
@@ -44,12 +45,6 @@ PAUSED = "paused"
 STOPPING = "stopping"
 
 
-class _PauseProcess(Protocol):
-    def suspend_all(self) -> bool: ...
-
-    def resume_all(self) -> bool: ...
-
-
 class _A2SProbe(Protocol):
     @property
     def last_local_endpoints(self) -> frozenset[tuple[str, int]]: ...
@@ -66,7 +61,7 @@ class AutoPauseController:
         settings: AppSettings,
         tracker: PresenceTracker,
         presence_gate: PresenceGate,
-        process_control: _PauseProcess,
+        process_control: PauseProcess,
         control_files: ControlFiles,
         saves_dir: Path,
         query_endpoint: QueryEndpoint | None,
