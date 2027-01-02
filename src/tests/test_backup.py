@@ -23,40 +23,48 @@ def _space(free: int) -> SpaceGuard:
     return SpaceGuard(disk_free=lambda _path: free)
 
 
-def test_parse_live_backup() -> None:
-    result = BackupName.from_filename("enshrouded-20260529-120000.tar.zst")
-    assert result == BackupName(
-        timestamp=datetime(2026, 5, 29, 12, 0, 0).astimezone(),
-        category=Category.LIVE,
-        fmt=BackupFormat.ZSTD,
-    )
-
-
-def test_parse_cold_backup() -> None:
-    result = BackupName.from_filename("enshrouded-20260529-180000-cold.tar.zst")
-    assert result == BackupName(
-        timestamp=datetime(2026, 5, 29, 18, 0, 0).astimezone(),
-        category=Category.COLD,
-        fmt=BackupFormat.ZSTD,
-    )
-
-
-def test_parse_emergency_gzip() -> None:
-    result = BackupName.from_filename("enshrouded-20260529-034522-emergency.tar.gz")
-    assert result == BackupName(
-        timestamp=datetime(2026, 5, 29, 3, 45, 22).astimezone(),
-        category=Category.EMERGENCY,
-        fmt=BackupFormat.GZIP,
-    )
-
-
-def test_parse_zip() -> None:
-    result = BackupName.from_filename("enshrouded-20260529-120000.zip")
-    assert result == BackupName(
-        timestamp=datetime(2026, 5, 29, 12, 0, 0).astimezone(),
-        category=Category.LIVE,
-        fmt=BackupFormat.ZIP,
-    )
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        (
+            "enshrouded-20260529-120000.tar.zst",
+            BackupName(
+                timestamp=datetime(2026, 5, 29, 12, 0, 0).astimezone(),
+                category=Category.LIVE,
+                fmt=BackupFormat.ZSTD,
+            ),
+        ),
+        (
+            "enshrouded-20260529-180000-cold.tar.zst",
+            BackupName(
+                timestamp=datetime(2026, 5, 29, 18, 0, 0).astimezone(),
+                category=Category.COLD,
+                fmt=BackupFormat.ZSTD,
+            ),
+        ),
+        (
+            "enshrouded-20260529-034522-emergency.tar.gz",
+            BackupName(
+                timestamp=datetime(2026, 5, 29, 3, 45, 22).astimezone(),
+                category=Category.EMERGENCY,
+                fmt=BackupFormat.GZIP,
+            ),
+        ),
+        (
+            "enshrouded-20260529-120000.zip",
+            BackupName(
+                timestamp=datetime(2026, 5, 29, 12, 0, 0).astimezone(),
+                category=Category.LIVE,
+                fmt=BackupFormat.ZIP,
+            ),
+        ),
+    ],
+)
+def test_parse_backup_filename(filename: str, expected: BackupName) -> None:
+    # GIVEN a valid Backup filename
+    # WHEN parsing it
+    # THEN the full Backup name is returned
+    assert BackupName.from_filename(filename) == expected
 
 
 def test_parse_invalid_filenames() -> None:
