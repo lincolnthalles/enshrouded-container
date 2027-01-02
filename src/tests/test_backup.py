@@ -59,14 +59,11 @@ def test_parse_zip() -> None:
     )
 
 
-def test_parse_invalid() -> None:
+def test_parse_invalid_filenames() -> None:
     assert BackupName.from_filename("random.txt") is None
     assert BackupName.from_filename("enshrouded-abc.tar.zst") is None
     assert BackupName.from_filename("backup-20260529-120000.tar.zst") is None
     assert BackupName.from_filename("enshrouded-20260529-120000-warm.tar.zst") is None
-
-
-def test_parse_invalid_date() -> None:
     assert BackupName.from_filename("enshrouded-99999999-999999.tar.zst") is None
 
 

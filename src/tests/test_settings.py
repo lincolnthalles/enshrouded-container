@@ -265,26 +265,12 @@ def test_load_settings_preserves_invalid_and_empty_fallbacks() -> None:
     )
 
 
-def test_load_settings_falls_back_for_non_integer_restart_delay() -> None:
-    # GIVEN a malformed restart grace value
-    source = {"AUTO_RESTART_MAX_DELAY": "soon"}
-
+def test_load_settings_falls_back_for_non_integer_values() -> None:
+    # GIVEN malformed restart grace and player poll interval values
     # WHEN loading settings
-    settings = load_settings(source)
-
-    # THEN the documented default applies
-    assert settings.auto_restart_max_delay == 3600
-
-
-def test_load_settings_falls_back_for_non_integer_poll_interval() -> None:
-    # GIVEN a malformed player poll interval
-    source = {"PLAYER_POLL_INTERVAL": "often"}
-
-    # WHEN loading settings
-    settings = load_settings(source)
-
-    # THEN the documented default applies
-    assert settings.player_poll_interval == 60
+    # THEN each documented default applies
+    assert load_settings({"AUTO_RESTART_MAX_DELAY": "soon"}).auto_restart_max_delay == 3600
+    assert load_settings({"PLAYER_POLL_INTERVAL": "often"}).player_poll_interval == 60
 
 
 def test_settings_are_frozen() -> None:

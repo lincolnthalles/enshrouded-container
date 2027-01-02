@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+import pytest
 from enshctl.lifecycle.auto_restart import (
     AutoRestartController,
     start_auto_restart,
@@ -15,8 +16,6 @@ from enshctl.settings import AppSettings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    import pytest
 
 
 def _settings(**overrides: object) -> AppSettings:
@@ -84,45 +83,21 @@ def test_disabled_starts_no_controller() -> None:
     assert thread is None
 
 
-def test_empty_schedule_logs_an_error_and_starts_nothing(caplog: pytest.LogCaptureFixture) -> None:
-    # GIVEN an enabled controller with no schedule
-    settings = _settings(auto_restart_enabled=True, auto_restart_cron="")
-
-    # WHEN starting the controller
-    with caplog.at_level("ERROR", logger="enshctl.lifecycle.auto_restart"):
-        thread = start_auto_restart(
-            settings,
-            stop_event=threading.Event(),
-            players_present=lambda: False,
-            request_relaunch=lambda _intent: None,
-        )
-
-    # THEN it fails closed with an error naming the setting
-    assert thread is None
-    assert "AUTO_RESTART_CRON" in caplog.text
-
-
-def test_invalid_schedule_logs_an_error_and_starts_nothing(caplog: pytest.LogCaptureFixture) -> None:
-    # GIVEN an enabled controller with a malformed schedule
-    settings = _settings(auto_restart_enabled=True, auto_restart_cron="not a cron")
-
-    # WHEN starting the controller
-    with caplog.at_level("ERROR", logger="enshctl.lifecycle.auto_restart"):
-        thread = start_auto_restart(
-            settings,
-            stop_event=threading.Event(),
-            players_present=lambda: False,
-            request_relaunch=lambda _intent: None,
-        )
-
-    # THEN it fails closed with an error naming the setting
-    assert thread is None
-    assert "AUTO_RESTART_CRON" in caplog.text
-
-
-def test_impossible_schedule_logs_an_error_and_starts_nothing(caplog: pytest.LogCaptureFixture) -> None:
-    # GIVEN an enabled controller with a schedule that never occurs
-    settings = _settings(auto_restart_enabled=True, auto_restart_cron="0 0 30 2 *")
+@pytest.mark.parametrize(
+    ("cron", "error"),
+    [
+        ("", "AUTO_RESTART_CRON"),
+        ("not a cron", "AUTO_RESTART_CRON"),
+        ("0 0 30 2 *", "no trigger"),
+    ],
+)
+def test_invalid_schedule_logs_error_and_starts_nothing(
+    caplog: pytest.LogCaptureFixture,
+    cron: str,
+    error: str,
+) -> None:
+    # GIVEN an enabled controller with an empty, malformed, or impossible schedule
+    settings = _settings(auto_restart_enabled=True, auto_restart_cron=cron)
 
     # WHEN starting the controller
     with caplog.at_level("ERROR", logger="enshctl.lifecycle.auto_restart"):
@@ -134,9 +109,9 @@ def test_impossible_schedule_logs_an_error_and_starts_nothing(caplog: pytest.Log
             wall_clock=lambda: datetime(2026, 5, 30, 8, 0, tzinfo=UTC),
         )
 
-    # THEN it fails closed instead of waiting forever
+    # THEN it fails closed with an error instead of starting or waiting forever
     assert thread is None
-    assert "no trigger" in caplog.text
+    assert error in caplog.text
 
 
 def test_frequent_schedule_warns_and_starts(caplog: pytest.LogCaptureFixture) -> None:

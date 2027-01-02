@@ -216,16 +216,21 @@ def test_generated_save_dir_defaults_when_relative(
     assert "not absolute" in caplog.text
 
 
-def test_generated_save_dir_defaults_when_invalid_json(
+@pytest.mark.parametrize("broken_path", ["invalid_json", "directory"])
+def test_generated_save_dir_defaults_when_unreadable(
     tmp_path: Path,
+    broken_path: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # GIVEN an unreadable Generated config
-    config_file = tmp_path / "enshrouded_server.json"
-    config_file.write_text("not json")
+    # GIVEN an invalid JSON file or a directory at the Generated config path
+    config_path = tmp_path / "enshrouded_server.json"
+    if broken_path == "invalid_json":
+        config_path.write_text("not json")
+    else:
+        config_path = tmp_path
     with caplog.at_level("WARNING", logger="enshctl.config"):
         # WHEN resolving the save directory
-        result = _read_save_dir(config_file, backup_dir=Path("/data/backups"))
+        result = _read_save_dir(config_path, backup_dir=Path("/data/backups"))
     # THEN the volume default is used with a warning
     assert result == SAVE_DIR
     assert "Could not read Generated config" in caplog.text
@@ -254,19 +259,6 @@ def test_generated_save_dir_defaults_when_unsafe(
     # THEN the volume default is used with a warning
     assert result == SAVE_DIR
     assert "overlaps protected path" in caplog.text
-
-
-def test_generated_save_dir_defaults_when_unreadable(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # GIVEN an unreadable Generated config path
-    with caplog.at_level("WARNING", logger="enshctl.config"):
-        # WHEN resolving the save directory
-        result = _read_save_dir(tmp_path, backup_dir=Path("/data/backups"))
-    # THEN the volume default is used with a warning
-    assert result == SAVE_DIR
-    assert "Could not read Generated config" in caplog.text
 
 
 def test_generated_save_dir_defaults_when_symlinked_protected(
